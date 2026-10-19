@@ -162,7 +162,15 @@ ALTER TABLE rides
   ADD COLUMN IF NOT EXISTS estimated_arrival_at TIMESTAMP,
   ADD COLUMN IF NOT EXISTS route_geometry JSONB,
   ADD COLUMN IF NOT EXISTS completed_at TIMESTAMP,
-  ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+  ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP,
+  ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30) NOT NULL DEFAULT 'CASH',
+  ADD COLUMN IF NOT EXISTS payment_status VARCHAR(30) NOT NULL DEFAULT 'UNPAID',
+  ADD COLUMN IF NOT EXISTS commission_amount NUMERIC(12,2),
+  ADD COLUMN IF NOT EXISTS driver_net_amount NUMERIC(12,2),
+  ADD COLUMN IF NOT EXISTS payment_reference VARCHAR(255),
+  ADD COLUMN IF NOT EXISTS customer_cash_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS driver_cash_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS payment_completed_at TIMESTAMP;
 
 
   CREATE UNIQUE INDEX IF NOT EXISTS rides_tracking_token_unique_idx
@@ -2520,6 +2528,7 @@ app.post(
 
       rideType = 'economy',
       passengers = 1,
+      paymentMethod = 'CARD',
 
       pickupLatitude = null,
       pickupLongitude = null,
@@ -2549,6 +2558,12 @@ app.post(
       Number(
         passengers
       );
+
+    const normalizedPaymentMethod = String(paymentMethod || 'CARD').trim().toUpperCase();
+    const allowedPaymentMethods = ['CARD', 'BANK_TRANSFER', 'WALLET', 'CASH'];
+    if (!allowedPaymentMethods.includes(normalizedPaymentMethod)) {
+      return res.status(422).json({ success: false, message: 'Choose card, bank transfer, FAGA Wallet, or cash.' });
+    }
 
     // ------------------------------------------
     // VALIDATE ADDRESSES
@@ -2758,6 +2773,8 @@ app.post(
 
             fare,
             status,
+            payment_method,
+            payment_status,
 
             distance_km,
             duration_minutes,
@@ -2785,13 +2802,15 @@ app.post(
 
             $10,
             'SEARCHING',
-
             $11,
+            'UNPAID',
+
             $12,
             $13,
             $14,
             $15,
             $16,
+            $17,
 
             CURRENT_TIMESTAMP,
             CURRENT_TIMESTAMP
@@ -2813,6 +2832,7 @@ app.post(
             passengerCount,
 
             fare,
+            normalizedPaymentMethod,
 
             route.distanceKm,
             route.durationMinutes,
@@ -2885,6 +2905,13 @@ app.post(
             Number(
               ride.fare
             ),
+
+          paymentMethod: ride.payment_method,
+          paymentStatus: ride.payment_status,
+          commissionAmount: ride.commission_amount == null ? null : Number(ride.commission_amount),
+          driverNetAmount: ride.driver_net_amount == null ? null : Number(ride.driver_net_amount),
+          customerCashConfirmed: Boolean(ride.customer_cash_confirmed),
+          driverCashConfirmed: Boolean(ride.driver_cash_confirmed),
 
           status:
             ride.status,
@@ -3630,211 +3657,8 @@ app.get(
   }
 );
 
-// ==========================================
-// UPDATE DRIVER LOCATION
-// ==========================================
-//
-// The driver sends GPS coordinates while
-// an active ride is running.
-//
-// This information is stored in:
-//
-// ride_locations
-//
-// It can then be consumed by:
-//
-// ride-tracking.html
-//
-// ==========================================
-
-app.post(
-  '/api/rides/:rideId/location',
-  async (req, res) => {
-
-    const rideId =
-      Number(
-        req.params.rideId
-      );
-
-    const latitude =
-      Number(
-        req.body.latitude
-      );
-
-    const longitude =
-      Number(
-        req.body.longitude
-      );
-
-    if (
-      !Number.isInteger(
-        rideId
-      ) ||
-      rideId <= 0
-    ) {
-
-      return res.status(422).json({
-        success: false,
-
-        message:
-          'Invalid ride ID.'
-      });
-    }
-
-    if (
-      !Number.isFinite(
-        latitude
-      ) ||
-      !Number.isFinite(
-        longitude
-      )
-    ) {
-
-      return res.status(422).json({
-        success: false,
-
-        message:
-          'Valid latitude and longitude are required.'
-      });
-    }
-
-    /*
-     * Basic geographic validation.
-     */
-
-    if (
-      latitude < -90 ||
-      latitude > 90 ||
-      longitude < -180 ||
-      longitude > 180
-    ) {
-
-      return res.status(422).json({
-        success: false,
-
-        message:
-          'Invalid GPS coordinates.'
-      });
-    }
-
-    try {
-
-      const rideResult =
-        await pool.query(
-          `
-          SELECT
-            id,
-            customer_id,
-            driver_id,
-            status
-          FROM rides
-          WHERE id = $1
-          LIMIT 1
-          `,
-          [rideId]
-        );
-
-      if (
-        !rideResult.rows.length
-      ) {
-
-        return res.status(404).json({
-          success: false,
-
-          message:
-            'Ride not found.'
-        });
-      }
-
-      const ride =
-        rideResult.rows[0];
-
-      /*
-       * Only the assigned driver or an
-       * authorized administrator can send
-       * ride GPS data.
-       */
-
-      const authorized =
-        ride.driver_id === req.user.id ||
-        req.user.role === 'admin' ||
-        req.user.role === 'super_admin';
-
-      if (!authorized) {
-
-        return res.status(403).json({
-          success: false,
-
-          message:
-            'You are not authorized to update this ride location.'
-        });
-      }
-
-      /*
-       * Don't continue tracking completed
-       * or cancelled rides.
-       */
-
-      if (
-        ride.status === 'COMPLETED' ||
-        ride.status === 'CANCELLED'
-      ) {
-
-        return res.status(409).json({
-          success: false,
-
-          message:
-            `Ride is already ${ride.status.toLowerCase()}.`
-        });
-      }
-
-      const result =
-        await pool.query(
-          `
-          INSERT INTO ride_locations (
-            ride_id,
-            latitude,
-            longitude,
-            created_at
-          )
-          VALUES (
-            $1,
-            $2,
-            $3,
-            CURRENT_TIMESTAMP
-          )
-          RETURNING *
-          `,
-          [
-            rideId,
-            latitude,
-            longitude
-          ]
-        );
-
-      return res.status(201).json({
-        success: true,
-
-        location:
-          result.rows[0]
-      });
-
-    } catch (error) {
-
-      console.error(
-        'FAGA ride location update error:',
-        error
-      );
-
-      return res.status(500).json({
-        success: false,
-
-        message:
-          'Unable to update ride location.'
-      });
-    }
-  }
-);
+// GPS writes are handled by the stricter rider-only endpoint below.
+// Do not register a second POST /api/rides/:rideId/location handler.
 
 // ==========================================
 // GET LATEST RIDE LOCATION
@@ -4291,15 +4115,37 @@ app.post(
     const rideId =
       Number.parseInt(req.params.id, 10);
 
-    const latitude =
-      Number(req.body.latitude);
+    const rawLatitude = req.body?.latitude;
+    const rawLongitude = req.body?.longitude;
+    const rawAccuracy = req.body?.accuracy;
 
-    const longitude =
-      Number(req.body.longitude);
+    if (
+      rawLatitude === null ||
+      rawLatitude === undefined ||
+      String(rawLatitude).trim() === "" ||
+      rawLongitude === null ||
+      rawLongitude === undefined ||
+      String(rawLongitude).trim() === ""
+    ) {
+      return res.status(422).json({
+        success: false,
+        message: "Latitude and longitude are required."
+      });
+    }
 
+    const latitude = Number(rawLatitude);
+    const longitude = Number(rawLongitude);
     const accuracy =
-      Number(req.body.accuracy || 0);
+      rawAccuracy === undefined || rawAccuracy === null
+        ? 0
+        : Number(rawAccuracy);
 
+    if (!Number.isFinite(accuracy) || accuracy < 0) {
+      return res.status(422).json({
+        success: false,
+        message: "GPS accuracy must be a valid non-negative number."
+      });
+    }
 
     // -----------------------------------------------------
     // Validate ride ID
@@ -7479,6 +7325,208 @@ app.post(
 // ------------------------------------------
 // GET WALLET + TRANSACTIONS
 // ------------------------------------------
+
+
+// =========================================================
+// RIDE PAYMENT: WALLET, PAYSTACK CARD/BANK TRANSFER, CASH
+// =========================================================
+const FAGA_RIDE_COMMISSION_RATE = 0.10;
+
+function ridePaymentAmounts(fareValue) {
+  const fare = Math.round(Number(fareValue) * 100) / 100;
+  const commission = Math.round(fare * FAGA_RIDE_COMMISSION_RATE * 100) / 100;
+  return { fare, commission, driverNet: Math.round((fare - commission) * 100) / 100 };
+}
+
+async function ensureFagaWallet(client, userId) {
+  const result = await client.query(
+    `INSERT INTO wallets (user_id, balance) VALUES ($1, 0.00)
+     ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
+     RETURNING id, balance`, [userId]
+  );
+  return result.rows[0];
+}
+
+// Wallet payment: debit customer and credit driver/commission in one DB transaction.
+app.post('/api/rides/:id/payment/wallet', async (req, res) => {
+  const rideId = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(rideId)) return res.status(422).json({ success: false, message: 'Invalid ride ID.' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query('SELECT * FROM rides WHERE id = $1 FOR UPDATE', [rideId]);
+    const ride = locked.rows[0];
+    if (!ride) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, message: 'Ride not found.' }); }
+    if (Number(ride.customer_id) !== Number(req.user.id)) { await client.query('ROLLBACK'); return res.status(403).json({ success: false, message: 'Only the customer who booked this ride can pay.' }); }
+    if (ride.status !== 'COMPLETED') { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'Payment is available after the ride is completed.' }); }
+    if (ride.payment_method !== 'WALLET') { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'This ride was not booked with FAGA Wallet.' }); }
+    if (!ride.driver_id) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'A driver must be assigned before settling this ride.' }); }
+    if (ride.payment_status === 'PAID') { await client.query('COMMIT'); return res.json({ success: true, message: 'Ride already paid.', paymentStatus: 'PAID' }); }
+    const amounts = ridePaymentAmounts(ride.fare);
+    const customerWallet = await ensureFagaWallet(client, req.user.id);
+    const customerBalance = await client.query('SELECT balance FROM wallets WHERE id = $1 FOR UPDATE', [customerWallet.id]);
+    if (Number(customerBalance.rows[0].balance) < amounts.fare) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'Insufficient FAGA Wallet balance. Please fund your wallet or use another payment method.' }); }
+    const driverWallet = await ensureFagaWallet(client, ride.driver_id);
+    await client.query('UPDATE wallets SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [amounts.fare, customerWallet.id]);
+    await client.query('UPDATE wallets SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [amounts.driverNet, driverWallet.id]);
+    await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description)
+      VALUES ($1, $2, 'RIDE_PAYMENT', 'COMPLETED', $3)`, [customerWallet.id, -amounts.fare, `Payment for FAGA ride #${rideId}`]);
+    await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description)
+      VALUES ($1, $2, 'RIDE_EARNING', 'COMPLETED', $3)`, [driverWallet.id, amounts.driverNet, `Net earnings for FAGA ride #${rideId}`]);
+    await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description)
+      VALUES (NULL, $1, 'RIDE_COMMISSION', 'COMPLETED', $2)`, [amounts.commission, `10% commission for FAGA ride #${rideId}`]);
+    await client.query(`UPDATE rides SET payment_status = 'PAID', commission_amount = $1,
+      driver_net_amount = $2, payment_completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $3`, [amounts.commission, amounts.driverNet, rideId]);
+    await client.query('COMMIT');
+    return res.json({ success: true, message: 'Ride paid successfully from FAGA Wallet.', paymentStatus: 'PAID', fare: amounts.fare, commission: amounts.commission, driverNet: amounts.driverNet });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('FAGA ride wallet payment error:', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to process wallet payment.' });
+  } finally { client.release(); }
+});
+
+// Initialize Paystack for a completed ride. The server controls amount and metadata.
+app.post('/api/rides/:id/payment/initialize', async (req, res) => {
+  const rideId = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(rideId)) return res.status(422).json({ success: false, message: 'Invalid ride ID.' });
+  if (!process.env.PAYSTACK_SECRET_KEY) return res.status(503).json({ success: false, message: 'Online payments are not configured.' });
+  try {
+    const rideResult = await pool.query('SELECT * FROM rides WHERE id = $1 AND customer_id = $2', [rideId, req.user.id]);
+    const ride = rideResult.rows[0];
+    if (!ride) return res.status(404).json({ success: false, message: 'Ride not found.' });
+    if (ride.status !== 'COMPLETED') return res.status(409).json({ success: false, message: 'You can pay after the ride is completed.' });
+    if (!ride.driver_id) return res.status(409).json({ success: false, message: 'This ride has no assigned driver to receive settlement.' });
+    if (!ride.driver_id) return res.status(409).json({ success: false, message: 'A driver must be assigned before settling this ride.' });
+    if (!['CARD', 'BANK_TRANSFER'].includes(ride.payment_method)) return res.status(409).json({ success: false, message: 'This ride is not configured for online payment.' });
+    if (ride.payment_status === 'PAID') return res.json({ success: true, alreadyPaid: true, paymentStatus: 'PAID' });
+    if (ride.payment_reference) return res.status(409).json({ success: false, message: 'A payment attempt already exists for this ride. Return to the existing checkout or contact FAGA support before trying again.' });
+    const userResult = await pool.query('SELECT email FROM users WHERE id = $1', [req.user.id]);
+    if (!userResult.rows[0]?.email) return res.status(400).json({ success: false, message: 'A valid account email is required for payment.' });
+    const client = await pool.connect();
+    let transactionId;
+    let reference;
+    try {
+      await client.query('BEGIN');
+      const wallet = await ensureFagaWallet(client, req.user.id);
+      reference = `FAGA-RIDE-${rideId}-${req.user.id}-${Date.now()}-${crypto.randomUUID()}`;
+      const tx = await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description, payment_provider, payment_reference)
+        VALUES ($1, $2, 'RIDE_PAYMENT', 'PENDING', $3, 'paystack', $4) RETURNING id`, [wallet.id, -Number(ride.fare), `Payment for FAGA ride #${rideId}`, reference]);
+      transactionId = tx.rows[0].id;
+      const reserved = await client.query(`UPDATE rides SET payment_reference = $1 WHERE id = $2 AND payment_status <> 'PAID' AND payment_reference IS NULL RETURNING id`, [reference, rideId]);
+      if (!reserved.rows.length) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'A payment attempt already exists for this ride.' }); }
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
+    finally { client.release(); }
+    try {
+      const response = await axios.post('https://api.paystack.co/transaction/initialize', {
+        email: userResult.rows[0].email,
+        amount: Math.round(Number(ride.fare) * 100),
+        reference,
+        channels: ride.payment_method === 'BANK_TRANSFER' ? ['bank_transfer'] : ['card', 'bank_transfer'],
+        callback_url: (() => { const callback = new URL(process.env.PAYSTACK_RIDE_CALLBACK_URL || process.env.PAYSTACK_CALLBACK_URL || 'https://faga-frontend-portal.vercel.app/Public-website/ride-tracking.html'); callback.searchParams.set('rideId', String(rideId)); return callback.toString(); })(),
+        metadata: { paymentType: 'ride', rideId, userId: req.user.id, transactionId }
+      }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, 'Content-Type': 'application/json' } });
+      if (!response.data?.status || !response.data?.data?.authorization_url) throw new Error('Paystack did not return a checkout URL.');
+      return res.json({ success: true, reference, authorizationUrl: response.data.data.authorization_url, accessCode: response.data.data.access_code });
+    } catch (error) {
+      await pool.query("UPDATE transactions SET status = 'FAILED' WHERE id = $1 AND status = 'PENDING'", [transactionId]);
+      await pool.query("UPDATE rides SET payment_reference = NULL WHERE id = $1 AND payment_status <> 'PAID' AND payment_reference = $2", [rideId, reference]);
+      console.error('FAGA ride payment initialization error:', error.response?.data || error.message);
+      return res.status(502).json({ success: false, message: 'Unable to initialize online ride payment.' });
+    }
+  } catch (error) {
+    console.error('FAGA ride payment initialization error:', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to initialize online ride payment.' });
+  }
+});
+
+// Verify Paystack server-to-server and settle once. Client return URL alone is never trusted.
+app.post('/api/rides/:id/payment/verify', async (req, res) => {
+  const rideId = Number.parseInt(req.params.id, 10);
+  const reference = String(req.body.reference || '').trim();
+  if (!Number.isInteger(rideId) || !reference) return res.status(422).json({ success: false, message: 'Ride ID and payment reference are required.' });
+  if (!process.env.PAYSTACK_SECRET_KEY) return res.status(503).json({ success: false, message: 'Online payments are not configured.' });
+  const client = await pool.connect();
+  try {
+    const provider = await axios.get(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } });
+    const payment = provider.data?.data;
+    await client.query('BEGIN');
+    const rideResult = await client.query('SELECT * FROM rides WHERE id = $1 FOR UPDATE', [rideId]);
+    const ride = rideResult.rows[0];
+    if (!ride || Number(ride.customer_id) !== Number(req.user.id)) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, message: 'Ride not found.' }); }
+    const txResult = await client.query(`SELECT t.*, w.user_id FROM transactions t JOIN wallets w ON w.id = t.wallet_id
+      WHERE t.payment_provider = 'paystack' AND t.payment_reference = $1 AND t.type = 'RIDE_PAYMENT' FOR UPDATE`, [reference]);
+    const tx = txResult.rows[0];
+    if (!tx || Number(tx.user_id) !== Number(req.user.id) || !String(tx.description || '').includes(`#${rideId}`)) { await client.query('ROLLBACK'); return res.status(403).json({ success: false, message: 'Payment reference does not belong to this ride.' }); }
+    if (ride.payment_status === 'PAID') { await client.query('COMMIT'); return res.json({ success: true, paymentStatus: 'PAID', message: 'Ride is already settled. No additional driver credit was made.' }); }
+    if (tx.status !== 'PENDING' || !payment || payment.status !== 'success' || payment.currency !== 'NGN' || Number(payment.amount) !== Math.round(Number(ride.fare) * 100) || String(payment.reference) !== reference) {
+      await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: 'Payment is not successful or does not match the ride fare.' });
+    }
+    if (ride.status !== 'COMPLETED' || !['CARD', 'BANK_TRANSFER'].includes(ride.payment_method) || !ride.driver_id) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'This ride cannot be settled through online payment until it is completed and has an assigned driver.' }); }
+    const amounts = ridePaymentAmounts(ride.fare);
+    const driverWallet = await ensureFagaWallet(client, ride.driver_id);
+    await client.query('UPDATE wallets SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [amounts.driverNet, driverWallet.id]);
+    await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description, payment_provider, payment_reference)
+      VALUES ($1, $2, 'RIDE_EARNING', 'COMPLETED', $3, 'paystack', $4)`, [driverWallet.id, amounts.driverNet, `Net earnings for FAGA ride #${rideId}`, `${reference}-driver`]);
+    await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description, payment_provider, payment_reference)
+      VALUES (NULL, $1, 'RIDE_COMMISSION', 'COMPLETED', $2, 'paystack', $3)`, [amounts.commission, `10% commission for FAGA ride #${rideId}`, `${reference}-commission`]);
+    await client.query("UPDATE transactions SET status = 'COMPLETED' WHERE id = $1", [tx.id]);
+    await client.query(`UPDATE rides SET payment_status = 'PAID', payment_reference = $1, commission_amount = $2,
+      driver_net_amount = $3, payment_completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $4`, [reference, amounts.commission, amounts.driverNet, rideId]);
+    await client.query('COMMIT');
+    return res.json({ success: true, paymentStatus: 'PAID', reference, fare: amounts.fare, commission: amounts.commission, driverNet: amounts.driverNet, message: 'Ride payment verified successfully.' });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('FAGA ride payment verification error:', error.response?.data || error.message);
+    return res.status(502).json({ success: false, message: 'Unable to verify ride payment with Paystack.' });
+  } finally { client.release(); }
+});
+
+// Cash must be confirmed independently by the customer and assigned driver.
+app.post('/api/rides/:id/payment/cash-confirmation', async (req, res) => {
+  const rideId = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(rideId)) return res.status(422).json({ success: false, message: 'Invalid ride ID.' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query('SELECT * FROM rides WHERE id = $1 FOR UPDATE', [rideId]);
+    const ride = result.rows[0];
+    if (!ride) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, message: 'Ride not found.' }); }
+    if (ride.payment_method !== 'CASH') { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'This ride is not a cash payment.' }); }
+    if (!ride.driver_id) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'A driver must be assigned before confirming cash.' }); }
+    if (ride.status !== 'COMPLETED') { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'Cash can be confirmed after the ride is completed.' }); }
+    let column;
+    if (Number(ride.customer_id) === Number(req.user.id)) column = 'customer_cash_confirmed';
+    else if (Number(ride.driver_id) === Number(req.user.id) && ['rider', 'driver'].includes(String(req.user.role).toLowerCase())) column = 'driver_cash_confirmed';
+    else { await client.query('ROLLBACK'); return res.status(403).json({ success: false, message: 'Only this ride customer or assigned driver can confirm cash.' }); }
+    if (ride.payment_status === 'PAID') { await client.query('COMMIT'); return res.json({ success: true, paymentStatus: 'PAID', message: 'Cash payment is already confirmed.' }); }
+    await client.query(`UPDATE rides SET ${column} = TRUE, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [rideId]);
+    const refreshed = await client.query('SELECT * FROM rides WHERE id = $1', [rideId]);
+    const updated = refreshed.rows[0];
+    let paymentStatus = 'AWAITING_CONFIRMATION';
+    if (updated.customer_cash_confirmed && updated.driver_cash_confirmed) {
+      const amounts = ridePaymentAmounts(updated.fare);
+      const driverWallet = await ensureFagaWallet(client, updated.driver_id);
+      // Cash was handed directly to the driver, so deduct FAGA's 10% commission
+      // from the driver's FAGA wallet balance (a negative balance records commission owed).
+      await client.query('UPDATE wallets SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [amounts.commission, driverWallet.id]);
+      await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description)
+        VALUES ($1, $2, 'RIDE_COMMISSION', 'COMPLETED', $3)`, [driverWallet.id, -amounts.commission, `10% cash ride commission deducted for FAGA ride #${rideId}`]);
+      await client.query(`INSERT INTO transactions (wallet_id, amount, type, status, description)
+        VALUES (NULL, $1, 'RIDE_COMMISSION_REVENUE', 'COMPLETED', $2)`, [amounts.commission, `FAGA commission revenue for cash ride #${rideId}; driver net after commission: NGN ${amounts.driverNet.toFixed(2)}`]);
+      await client.query(`UPDATE rides SET payment_status = 'PAID', commission_amount = $1, driver_net_amount = $2,
+        payment_completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $3`, [amounts.commission, amounts.driverNet, rideId]);
+      paymentStatus = 'PAID';
+    }
+    await client.query('COMMIT');
+    return res.json({ success: true, paymentStatus, customerCashConfirmed: Boolean(updated.customer_cash_confirmed || column === 'customer_cash_confirmed'), driverCashConfirmed: Boolean(updated.driver_cash_confirmed || column === 'driver_cash_confirmed'), message: paymentStatus === 'PAID' ? 'Both parties confirmed cash payment.' : 'Your confirmation is saved. Waiting for the other party to confirm.' });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('FAGA cash confirmation error:', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to save cash confirmation.' });
+  } finally { client.release(); }
+});
 
 app.get(
   '/api/finance/wallet',

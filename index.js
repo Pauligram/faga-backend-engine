@@ -5,13 +5,16 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const axios = require('axios');
 const crypto = require('crypto');
+const { fagaSafeHexCompare, verifyFagaPaystackSignature } = require('./paystack-signatures');
 
 const http = require('http');
 const { Server } = require('socket.io');
 const app = express();
+
 const PORT = process.env.PORT || 3000;
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const JWT_SECRET = process.env.JWT_SECRET;
+const { rateLimit } = require('express-rate-limit');
 
 // Never start with a known or empty signing secret. Configure a unique
 // secret in Railway Variables and in a local, uncommitted .env file.
@@ -58,19 +61,58 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
 
-  if (origin && allowedOrigins.has(origin)) {
+  // If a browser connects, check the whitelist. If a mobile app connects (no origin), let it in!
+  if (!origin) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  } else if (allowedOrigins.has(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
   }
 
   if (req.method === 'OPTIONS') {
-    if (origin && !allowedOrigins.has(origin)) return res.sendStatus(403);
     return res.sendStatus(204);
   }
   next();
 });
 
-// Keep request bodies bounded to reduce abuse from oversized JSON payloads.
-app.use(express.json({ limit: '1mb' }));
+
+
+// Keep request bodies bounded and preserve the exact raw
+// Paystack webhook payload for signature verification.
+app.use(express.json({
+  limit: '1mb',
+  verify: (req, res, buffer) => {
+    if (req.originalUrl.split('?')[0] === '/api/webhooks/paystack') {
+      req.rawBody = Buffer.from(buffer);
+    }
+  }
+}));
+
+
+// ==========================================
+// AUTHENTICATION RATE LIMITING
+// ==========================================
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many login attempts. Please try again in 15 minutes.'
+  }
+});
+
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  limit: 5,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many registration attempts. Please try again later.'
+  }
+});
 
 // ==========================================
 // HEALTH CHECK
@@ -96,7 +138,7 @@ app.get('/api/health', async (req, res) => {
 });
 
 // ==========================================
-// ðŸ—„ï¸ FAGA POSTGRESQL DATABASE CONNECTION
+// FAGA POSTGRESQL DATABASE CONNECTION
 // ==========================================
 
 // Local development should use DATABASE_PUBLIC_URL.
@@ -198,9 +240,9 @@ CREATE INDEX IF NOT EXISTS users_rider_available_idx
   ON users(rider_available);
 `;
 
-// AUTOMATED TABLE GENERATION ENGINE (Runs on Boot)
 const initDatabase = async () => {
   const schemaQuery = `
+
     CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
       name VARCHAR(255) NOT NULL,
@@ -208,11 +250,18 @@ const initDatabase = async () => {
       password VARCHAR(255) NOT NULL,
       role VARCHAR(50) DEFAULT 'customer',
       is_active BOOLEAN DEFAULT true,
+      phone VARCHAR(50),
+      must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
+      rider_available BOOLEAN DEFAULT FALSE,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(50);
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS phone VARCHAR(50);
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
 
     CREATE TABLE IF NOT EXISTS admin_accounts (
       id SERIAL PRIMARY KEY,
@@ -235,55 +284,32 @@ const initDatabase = async () => {
 
     CREATE TABLE IF NOT EXISTS deliveries (
       id SERIAL PRIMARY KEY,
-
       customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       rider_id INT REFERENCES users(id) ON DELETE SET NULL,
-
       status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
-
       pickup_address TEXT NOT NULL,
       pickup_latitude NUMERIC(10, 8),
       pickup_longitude NUMERIC(11, 8),
-
       dropoff_address TEXT NOT NULL,
       dropoff_latitude NUMERIC(10, 8),
       dropoff_longitude NUMERIC(11, 8),
-
       package_description TEXT,
       package_type VARCHAR(100),
       package_weight NUMERIC(10, 2),
-
       recipient_name VARCHAR(255),
       recipient_phone VARCHAR(50),
-
       distance_km NUMERIC(10, 2),
       delivery_fee NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
-
       requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       accepted_at TIMESTAMP,
       picked_up_at TIMESTAMP,
       delivered_at TIMESTAMP,
       cancelled_at TIMESTAMP,
-
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    CREATE TABLE IF NOT EXISTS delivery_matches (
-      id SERIAL PRIMARY KEY,
 
-      delivery_id INT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
-      rider_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-
-      status VARCHAR(50) NOT NULL DEFAULT 'OFFERED',
-
-      offered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      responded_at TIMESTAMP,
-
-      UNIQUE(delivery_id, rider_id)
-    );
-
-    -- Upgrade existing deliveries table safely
     ALTER TABLE deliveries
       ADD COLUMN IF NOT EXISTS pickup_latitude NUMERIC(10, 8),
       ADD COLUMN IF NOT EXISTS pickup_longitude NUMERIC(11, 8),
@@ -295,13 +321,27 @@ const initDatabase = async () => {
       ADD COLUMN IF NOT EXISTS recipient_name VARCHAR(255),
       ADD COLUMN IF NOT EXISTS recipient_phone VARCHAR(50),
       ADD COLUMN IF NOT EXISTS distance_km NUMERIC(10, 2),
-      ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(12, 2) DEFAULT 0.00,
-      ADD COLUMN IF NOT EXISTS requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(12, 2)
+        NOT NULL DEFAULT 0.00,
+      ADD COLUMN IF NOT EXISTS requested_at TIMESTAMP
+        DEFAULT CURRENT_TIMESTAMP,
       ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMP,
       ADD COLUMN IF NOT EXISTS picked_up_at TIMESTAMP,
       ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP,
       ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP,
-      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP
+        DEFAULT CURRENT_TIMESTAMP;
+
+    CREATE TABLE IF NOT EXISTS delivery_matches (
+      id SERIAL PRIMARY KEY,
+      delivery_id INT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+      rider_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status VARCHAR(50) NOT NULL DEFAULT 'OFFERED',
+      offered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      responded_at TIMESTAMP,
+      UNIQUE(delivery_id, rider_id)
+    );
+
 
     CREATE TABLE IF NOT EXISTS telemetries (
       id SERIAL PRIMARY KEY,
@@ -332,146 +372,314 @@ const initDatabase = async () => {
       type VARCHAR(50) NOT NULL,
       status VARCHAR(50) DEFAULT 'COMPLETED',
       description TEXT,
+      payment_provider VARCHAR(50),
+      payment_reference VARCHAR(255),
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    ALTER TABLE transactions
-      ADD COLUMN IF NOT EXISTS payment_provider VARCHAR(50),
-      ADD COLUMN IF NOT EXISTS payment_reference VARCHAR(255);
+    -- =====================================================
+    -- PAYSTACK PAYMENT SCHEMA
+    -- =====================================================
 
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_payment_reference
-      ON transactions(payment_provider, payment_reference)
-      WHERE payment_reference IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS
+      transactions_paystack_reference_unique_idx
+    ON transactions(payment_reference)
+    WHERE LOWER(payment_provider) = 'paystack'
+      AND payment_reference IS NOT NULL;
 
-      CREATE TABLE IF NOT EXISTS seller_applications (
-    id SERIAL PRIMARY KEY,
-    user_id INT UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-    store_name VARCHAR(255) NOT NULL,
-    business_address TEXT NOT NULL,
-    status VARCHAR(50) DEFAULT 'pending',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+    CREATE TABLE IF NOT EXISTS paystack_webhook_events (
+      id BIGSERIAL PRIMARY KEY,
+      event_key VARCHAR(255) NOT NULL UNIQUE,
+      event_type VARCHAR(100) NOT NULL,
+      payment_reference VARCHAR(255),
+      processing_status VARCHAR(30) NOT NULL DEFAULT 'PROCESSING',
+      processed_at TIMESTAMP,
+      last_error TEXT,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
 
-  -- Securely added store_type to separate physical items from hot food menus
-  CREATE TABLE IF NOT EXISTS seller_profiles (
-    id SERIAL PRIMARY KEY,
-    user_id INT UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-    store_name VARCHAR(255) NOT NULL,
-    store_type VARCHAR(50) NOT NULL DEFAULT 'MARKETPLACE', -- 'MARKETPLACE' or 'RESTAURANT'
-    business_address TEXT NOT NULL,
-    is_open BOOLEAN DEFAULT TRUE,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+    -- =====================================================
+    -- END PAYSTACK PAYMENT SCHEMA
+    -- =====================================================
 
-  -- Corrected to reference seller_profiles(id) instead of user_id
-  CREATE TABLE IF NOT EXISTS marketplace_products (
-    id SERIAL PRIMARY KEY,
-    store_id INT NOT NULL REFERENCES seller_profiles(id) ON DELETE CASCADE,
-    name VARCHAR(255) NOT NULL,
-    description TEXT,
-    price NUMERIC(12, 2) NOT NULL CHECK (price >= 0),
-    inventory_count INT NOT NULL DEFAULT 0 CHECK (inventory_count >= 0),
-    category VARCHAR(100),
-    is_available BOOLEAN DEFAULT TRUE,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+    CREATE TABLE IF NOT EXISTS seller_applications (
+      id SERIAL PRIMARY KEY,
+      user_id INT UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      store_name VARCHAR(255) NOT NULL,
+      business_address TEXT NOT NULL,
+      status VARCHAR(50) DEFAULT 'pending',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
-  -- Corrected references and added logistics fallback parameters
-  CREATE TABLE IF NOT EXISTS marketplace_orders (
-    id SERIAL PRIMARY KEY,
-    customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    store_id INT NOT NULL REFERENCES seller_profiles(id) ON DELETE CASCADE,
-    total_amount NUMERIC(12, 2) NOT NULL CHECK (total_amount >= 0),
-    status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
-    delivery_id INT REFERENCES deliveries(id) ON DELETE SET NULL,
-    delivery_address TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+    CREATE TABLE IF NOT EXISTS seller_profiles (
+      id SERIAL PRIMARY KEY,
+      user_id INT UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      store_name VARCHAR(255) NOT NULL,
+      store_type VARCHAR(50) NOT NULL DEFAULT 'MARKETPLACE',
+      business_address TEXT NOT NULL,
+      is_open BOOLEAN DEFAULT TRUE,
+      latitude NUMERIC(10, 8),
+      longitude NUMERIC(11, 8),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
-  CREATE TABLE IF NOT EXISTS order_items (
-    id SERIAL PRIMARY KEY,
-    order_id INT NOT NULL REFERENCES marketplace_orders(id) ON DELETE CASCADE,
-    product_id INT NOT NULL REFERENCES marketplace_products(id) ON DELETE RESTRICT,
-    quantity INT NOT NULL CHECK (quantity > 0),
-    unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0)
-  );
+    CREATE TABLE IF NOT EXISTS marketplace_products (
+      id SERIAL PRIMARY KEY,
+      store_id INT NOT NULL REFERENCES seller_profiles(id) ON DELETE CASCADE,
+      name VARCHAR(255) NOT NULL,
+      description TEXT,
+      price NUMERIC(12, 2) NOT NULL CHECK (price >= 0),
+      inventory_count INT NOT NULL DEFAULT 0 CHECK (inventory_count >= 0),
+      category VARCHAR(100),
+      is_available BOOLEAN DEFAULT TRUE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
-   CREATE TABLE IF NOT EXISTS artisan_profiles (
-    id SERIAL PRIMARY KEY,
-    user_id INT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    service_type VARCHAR(100) NOT NULL, -- e.g., 'PLUMBER', 'ELECTRICIAN', 'MECHANIC'
-    hourly_rate NUMERIC(12, 2) NOT NULL CHECK (hourly_rate >= 0),
-    bio TEXT,
-    is_available BOOLEAN DEFAULT TRUE,
-    latitude NUMERIC(10, 8),
-    longitude NUMERIC(11, 8),
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+    CREATE TABLE IF NOT EXISTS marketplace_orders (
+      id SERIAL PRIMARY KEY,
+      customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      store_id INT NOT NULL REFERENCES seller_profiles(id) ON DELETE CASCADE,
+      total_amount NUMERIC(12, 2) NOT NULL CHECK (total_amount >= 0),
+      status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
+      payment_method VARCHAR(30) NOT NULL DEFAULT 'CARD',
+      payment_status VARCHAR(30) NOT NULL DEFAULT 'UNPAID',
+      delivery_id INT REFERENCES deliveries(id) ON DELETE SET NULL,
+      delivery_address TEXT NOT NULL,
+      delivery_latitude NUMERIC(10, 8),
+      delivery_longitude NUMERIC(11, 8),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
-  CREATE TABLE IF NOT EXISTS artisan_bookings (
-    id SERIAL PRIMARY KEY,
-    customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    artisan_id INT NOT NULL REFERENCES artisan_profiles(id) ON DELETE CASCADE,
-    booking_date DATE NOT NULL,
-    time_slot VARCHAR(50) NOT NULL, -- e.g., '09:00 - 11:00'
-    status VARCHAR(50) NOT NULL DEFAULT 'REQUESTED', -- 'REQUESTED', 'CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'
-    agreed_cost NUMERIC(12, 2) NOT NULL CHECK (agreed_cost >= 0),
-    payment_status VARCHAR(30) NOT NULL DEFAULT 'UNPAID',
-    problem_description TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+    ALTER TABLE marketplace_orders
+      ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+      ADD COLUMN IF NOT EXISTS distance_km NUMERIC(10,2);
 
-  -- Upgrade existing artisan profiles with location coordinates
-ALTER TABLE artisan_profiles
-  ADD COLUMN IF NOT EXISTS latitude NUMERIC(10, 8),
-  ADD COLUMN IF NOT EXISTS longitude NUMERIC(11, 8);
+    CREATE TABLE IF NOT EXISTS marketplace_order_escrows (
+      id BIGSERIAL PRIMARY KEY,
+      order_id INT NOT NULL UNIQUE
+        REFERENCES marketplace_orders(id) ON DELETE CASCADE,
+      seller_user_id INT NOT NULL
+        REFERENCES users(id) ON DELETE RESTRICT,
+      product_subtotal NUMERIC(12,2) NOT NULL CHECK (product_subtotal >= 0),
+      commission_amount NUMERIC(12,2) NOT NULL CHECK (commission_amount >= 0),
+      seller_net_amount NUMERIC(12,2) NOT NULL CHECK (seller_net_amount >= 0),
+      delivery_fee NUMERIC(12,2) NOT NULL DEFAULT 0.00 CHECK (delivery_fee >= 0),
+      status VARCHAR(20) NOT NULL DEFAULT 'HELD'
+        CHECK (status IN ('HELD', 'RELEASED')),
+      release_transaction_id INT UNIQUE
+        REFERENCES transactions(id) ON DELETE SET NULL,
+      held_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      released_at TIMESTAMP,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      CHECK (seller_net_amount + commission_amount = product_subtotal),
+      CHECK (
+        (status = 'HELD' AND released_at IS NULL)
+        OR
+        (status = 'RELEASED' AND released_at IS NOT NULL)
+      )
+    );
+    CREATE TABLE IF NOT EXISTS order_items (
+      id SERIAL PRIMARY KEY,
+      order_id INT NOT NULL REFERENCES marketplace_orders(id) ON DELETE CASCADE,
+      product_id INT NOT NULL REFERENCES marketplace_products(id) ON DELETE RESTRICT,
+      quantity INT NOT NULL CHECK (quantity > 0),
+      unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0)
+    );
 
--- Add the customer’s description of the requested work
-ALTER TABLE artisan_bookings
-  ADD COLUMN IF NOT EXISTS problem_description TEXT;
+    CREATE TABLE IF NOT EXISTS artisan_profiles (
+      id SERIAL PRIMARY KEY,
+      user_id INT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      service_type VARCHAR(100) NOT NULL,
+      hourly_rate NUMERIC(12, 2) NOT NULL CHECK (hourly_rate >= 0),
+      bio TEXT,
+      is_available BOOLEAN DEFAULT TRUE,
+      latitude NUMERIC(10, 8),
+      longitude NUMERIC(11, 8),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
--- Speed up artisan location searches
-CREATE INDEX IF NOT EXISTS artisan_profiles_service_available_idx
-  ON artisan_profiles (service_type, is_available);
-
-CREATE INDEX IF NOT EXISTS artisan_profiles_location_idx
-  ON artisan_profiles (latitude, longitude);
-
--- Prevent duplicate active bookings for the same exact time slot
-CREATE UNIQUE INDEX IF NOT EXISTS artisan_bookings_active_slot_unique
-  ON artisan_bookings (artisan_id, booking_date, time_slot)
-  WHERE status IN ('REQUESTED', 'CONFIRMED', 'IN_PROGRESS');
-
-  -- Optimization Indexes for Live High-Traffic Queries
-  CREATE INDEX IF NOT EXISTS idx_seller_profiles_type ON seller_profiles(store_type);
-  CREATE INDEX IF NOT EXISTS idx_artisan_profiles_search ON artisan_profiles(service_type, is_available);
-  CREATE INDEX IF NOT EXISTS idx_artisan_bookings_date ON artisan_bookings(booking_date, time_slot);
+    CREATE TABLE IF NOT EXISTS artisan_bookings (
+      id SERIAL PRIMARY KEY,
+      customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      artisan_id INT NOT NULL REFERENCES artisan_profiles(id) ON DELETE CASCADE,
+      booking_date DATE NOT NULL,
+      time_slot VARCHAR(50) NOT NULL,
+      status VARCHAR(50) NOT NULL DEFAULT 'REQUESTED',
+      agreed_cost NUMERIC(12, 2) NOT NULL CHECK (agreed_cost >= 0),
+      payment_status VARCHAR(30) NOT NULL DEFAULT 'UNPAID',
+      problem_description TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
     CREATE TABLE IF NOT EXISTS jobs (
       id SERIAL PRIMARY KEY,
       title VARCHAR(255) NOT NULL,
       description TEXT NOT NULL,
       status VARCHAR(50) DEFAULT 'open',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      provider_id INT REFERENCES users(id) ON DELETE SET NULL,
+      category VARCHAR(150),
+      location VARCHAR(255),
+      employment_type VARCHAR(100),
+      salary_min NUMERIC(12, 2),
+      salary_max NUMERIC(12, 2),
+      application_deadline TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-        -- =========================================================
-    -- FAGA JOB PROVIDER / APPLICANT SYSTEM
-    -- =========================================================
+    CREATE TABLE IF NOT EXISTS job_provider_applications (
+      id SERIAL PRIMARY KEY,
+      user_id INT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      business_name VARCHAR(255) NOT NULL,
+      business_description TEXT,
+      business_address TEXT NOT NULL,
+      phone VARCHAR(50),
+      status VARCHAR(50) NOT NULL DEFAULT 'pending',
+      reviewed_by INT REFERENCES users(id) ON DELETE SET NULL,
+      reviewed_at TIMESTAMP,
+      rejection_reason TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS job_provider_profiles (
+      id SERIAL PRIMARY KEY,
+      user_id INT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      business_name VARCHAR(255) NOT NULL,
+      business_description TEXT,
+      business_address TEXT,
+      phone VARCHAR(50),
+      website VARCHAR(255),
+      logo_url TEXT,
+      is_verified BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS job_applicant_profiles (
+      id SERIAL PRIMARY KEY,
+      user_id INT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      headline VARCHAR(255),
+      bio TEXT,
+      skills TEXT,
+      experience TEXT,
+      education TEXT,
+      cv_url TEXT,
+      phone VARCHAR(50),
+      location VARCHAR(255),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    ALTER TABLE job_applicant_profiles ADD COLUMN IF NOT EXISTS date_of_birth DATE;
+    ALTER TABLE job_applicant_profiles ADD COLUMN IF NOT EXISTS gender VARCHAR(30);
+    ALTER TABLE job_applicant_profiles ADD COLUMN IF NOT EXISTS state VARCHAR(100);
+    ALTER TABLE job_applicant_profiles ADD COLUMN IF NOT EXISTS city VARCHAR(100);
+    ALTER TABLE job_applicant_profiles ADD COLUMN IF NOT EXISTS address TEXT;
+    ALTER TABLE job_applicant_profiles ADD COLUMN IF NOT EXISTS certifications TEXT;
+
+
+    CREATE TABLE IF NOT EXISTS job_applications (
+      id SERIAL PRIMARY KEY,
+      job_id INT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+      applicant_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      cover_letter TEXT,
+      proposed_salary NUMERIC(12, 2),
+      status VARCHAR(50) NOT NULL DEFAULT 'pending',
+      reviewed_at TIMESTAMP,
+      accepted_at TIMESTAMP,
+      rejected_at TIMESTAMP,
+      withdrawn_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+UNIQUE(job_id, applicant_id)
+);
+
+CREATE TABLE IF NOT EXISTS job_applicant_access_payments (
+  id BIGSERIAL PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  plan VARCHAR(20) NOT NULL CHECK (plan IN ('quarterly', 'annual')),
+  amount NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+  currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+  reference VARCHAR(120) NOT NULL UNIQUE,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PAID', 'FAILED')),
+  starts_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS job_applicant_access_user_status_idx
+  ON job_applicant_access_payments(user_id, status, expires_at DESC);
+CREATE TABLE IF NOT EXISTS rides (
+id SERIAL PRIMARY KEY,
+customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+driver_id INT REFERENCES users(id) ON DELETE SET NULL,
+pickup_address TEXT NOT NULL,
+pickup_latitude NUMERIC(10, 8),
+pickup_longitude NUMERIC(11, 8),
+destination_address TEXT NOT NULL,
+destination_latitude NUMERIC(10, 8),
+destination_longitude NUMERIC(11, 8),
+ride_type VARCHAR(50) NOT NULL DEFAULT 'economy',
+passengers INT NOT NULL DEFAULT 1,
+fare NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+status VARCHAR(50) NOT NULL DEFAULT 'REQUESTED',
+tracking_token VARCHAR(64),
+distance_km NUMERIC(10, 2),
+duration_minutes INT,
+driver_eta_minutes INT,
+estimated_arrival_at TIMESTAMP,
+route_geometry JSONB,
+completed_at TIMESTAMP,
+cancelled_at TIMESTAMP,
+payment_method VARCHAR(30) NOT NULL DEFAULT 'CASH',
+payment_status VARCHAR(30) NOT NULL DEFAULT 'UNPAID',
+commission_amount NUMERIC(12,2),
+driver_net_amount NUMERIC(12,2),
+payment_reference VARCHAR(255),
+customer_cash_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+driver_cash_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+payment_completed_at TIMESTAMP,
+created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ride_locations (
+id SERIAL PRIMARY KEY,
+ride_id INT NOT NULL REFERENCES rides(id) ON DELETE CASCADE,
+latitude NUMERIC(10, 8) NOT NULL,
+longitude NUMERIC(11, 8) NOT NULL,
+created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+-- CORE INDEX STABILIZATION
+-- Keep only indexes whose tables are created before this point.
+ALTER TABLE seller_profiles
+  ADD COLUMN IF NOT EXISTS store_type VARCHAR(50) NOT NULL DEFAULT 'MARKETPLACE';
+CREATE INDEX IF NOT EXISTS idx_seller_profiles_type
+  ON seller_profiles(store_type);
+
+
+    /* ========================================================= */
+    /* FAGA JOB PROVIDER / APPLICANT SYSTEM                      */
+    /* ========================================================= */
 
     ALTER TABLE jobs
       ADD COLUMN IF NOT EXISTS provider_id INT
-        REFERENCES users(id) ON DELETE SET NULL,
+      REFERENCES users(id) ON DELETE SET NULL,
       ADD COLUMN IF NOT EXISTS category VARCHAR(150),
       ADD COLUMN IF NOT EXISTS location VARCHAR(255),
       ADD COLUMN IF NOT EXISTS employment_type VARCHAR(100),
       ADD COLUMN IF NOT EXISTS salary_min NUMERIC(12, 2),
       ADD COLUMN IF NOT EXISTS salary_max NUMERIC(12, 2),
       ADD COLUMN IF NOT EXISTS application_deadline TIMESTAMP,
+      ADD COLUMN IF NOT EXISTS reviewed_by INT REFERENCES users(id) ON DELETE SET NULL,
+      ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP,
+      ADD COLUMN IF NOT EXISTS rejection_reason TEXT,
       ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
 
     CREATE INDEX IF NOT EXISTS jobs_provider_idx
@@ -484,137 +692,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS artisan_bookings_active_slot_unique
       ON jobs(category);
 
 
-    -- ---------------------------------------------------------
-    -- JOB PROVIDER APPLICATIONS
-    -- ---------------------------------------------------------
+    /* --------------------------------------------------------- */
+    /* JOB PROVIDER APPLICATIONS                                 */
+    /* --------------------------------------------------------- */
 
-    CREATE TABLE IF NOT EXISTS job_provider_applications (
-      id SERIAL PRIMARY KEY,
 
-      user_id INT UNIQUE NOT NULL
-        REFERENCES users(id) ON DELETE CASCADE,
 
-      business_name VARCHAR(255) NOT NULL,
-
-      business_description TEXT,
-
-      business_address TEXT NOT NULL,
-
-      phone VARCHAR(50),
-
-      status VARCHAR(50) NOT NULL DEFAULT 'pending',
-
-      reviewed_by INT
-        REFERENCES users(id) ON DELETE SET NULL,
-
-      reviewed_at TIMESTAMP,
-
-      rejection_reason TEXT,
-
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
 
     CREATE INDEX IF NOT EXISTS job_provider_applications_status_idx
       ON job_provider_applications(status);
 
 
-    -- ---------------------------------------------------------
-    -- JOB PROVIDER PROFILES
-    -- ---------------------------------------------------------
-
-    CREATE TABLE IF NOT EXISTS job_provider_profiles (
-      id SERIAL PRIMARY KEY,
-
-      user_id INT UNIQUE NOT NULL
-        REFERENCES users(id) ON DELETE CASCADE,
-
-      business_name VARCHAR(255) NOT NULL,
-
-      business_description TEXT,
-
-      business_address TEXT,
-
-      phone VARCHAR(50),
-
-      website VARCHAR(255),
-
-      logo_url TEXT,
-
-      is_verified BOOLEAN DEFAULT FALSE,
-
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
+    /*---------------------------------------------------------*/
+    /* JOB PROVIDER PROFILES                                    */
+    /* ---------------------------------------------------------*/
 
 
-    -- ---------------------------------------------------------
-    -- JOB APPLICANT PROFILES
-    -- ---------------------------------------------------------
-
-    CREATE TABLE IF NOT EXISTS job_applicant_profiles (
-      id SERIAL PRIMARY KEY,
-
-      user_id INT UNIQUE NOT NULL
-        REFERENCES users(id) ON DELETE CASCADE,
-
-      headline VARCHAR(255),
-
-      bio TEXT,
-
-      skills TEXT,
-
-      experience TEXT,
-
-      education TEXT,
-
-      cv_url TEXT,
-
-      phone VARCHAR(50),
-
-      location VARCHAR(255),
-
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
 
 
-    -- ---------------------------------------------------------
-    -- JOB APPLICATIONS
-    -- ---------------------------------------------------------
+    /*---------------------------------------------------------*/
+    /* JOB APPLICANT PROFILES                                    */
+    /* ---------------------------------------------------------*/
 
-    CREATE TABLE IF NOT EXISTS job_applications (
-      id SERIAL PRIMARY KEY,
 
-      job_id INT NOT NULL
-        REFERENCES jobs(id) ON DELETE CASCADE,
 
-      applicant_id INT NOT NULL
-        REFERENCES users(id) ON DELETE CASCADE,
+    /*---------------------------------------------------------*/
+    /* JOB APPLICATION                                          */
+    /* ---------------------------------------------------------*/
 
-      cover_letter TEXT,
-
-      proposed_salary NUMERIC(12, 2),
-
-      status VARCHAR(50) NOT NULL DEFAULT 'pending',
-
-      reviewed_at TIMESTAMP,
-
-      accepted_at TIMESTAMP,
-
-      rejected_at TIMESTAMP,
-
-      withdrawn_at TIMESTAMP,
-
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-      UNIQUE(job_id, applicant_id)
-    );
 
     CREATE INDEX IF NOT EXISTS job_applications_job_idx
       ON job_applications(job_id);
@@ -625,99 +730,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS artisan_bookings_active_slot_unique
     CREATE INDEX IF NOT EXISTS job_applications_status_idx
       ON job_applications(status);
 
-
-
-
-    CREATE TABLE IF NOT EXISTS rides (
-      id SERIAL PRIMARY KEY,
-
-      customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      driver_id INT REFERENCES users(id) ON DELETE SET NULL,
-
-      pickup_address TEXT NOT NULL,
-      pickup_latitude NUMERIC(10, 8),
-      pickup_longitude NUMERIC(11, 8),
-
-      destination_address TEXT NOT NULL,
-      destination_latitude NUMERIC(10, 8),
-      destination_longitude NUMERIC(11, 8),
-
-      ride_type VARCHAR(50) NOT NULL DEFAULT 'economy',
-      passengers INT NOT NULL DEFAULT 1,
-
-      fare NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
-      status VARCHAR(50) NOT NULL DEFAULT 'REQUESTED',
-
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS ride_locations (
-      id SERIAL PRIMARY KEY,
-      ride_id INT NOT NULL REFERENCES rides(id) ON DELETE CASCADE,
-      latitude NUMERIC(10, 8) NOT NULL,
-      longitude NUMERIC(11, 8) NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
-    
-    -- MARKETPLACE PRODUCT STORAGE
-    CREATE TABLE IF NOT EXISTS marketplace_products (
-      id SERIAL PRIMARY KEY,
-      seller_id INT NOT NULL REFERENCES seller_profiles(user_id) ON DELETE CASCADE,
-      name VARCHAR(255) NOT NULL,
-      description TEXT,
-      price NUMERIC(12, 2) NOT NULL CHECK (price >= 0),
-      inventory_count INT NOT NULL DEFAULT 0 CHECK (inventory_count >= 0),
-      category VARCHAR(100),
-      is_available BOOLEAN DEFAULT TRUE,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
-    -- MARKETPLACE ORDERS
-    CREATE TABLE IF NOT EXISTS marketplace_orders (
-      id SERIAL PRIMARY KEY,
-      customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      seller_id INT NOT NULL REFERENCES seller_profiles(user_id) ON DELETE CASCADE,
-      total_amount NUMERIC(12, 2) NOT NULL CHECK (total_amount >= 0),
-      status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
-      delivery_id INT REFERENCES deliveries(id) ON DELETE SET NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS order_items (
-      id SERIAL PRIMARY KEY,
-      order_id INT NOT NULL REFERENCES marketplace_orders(id) ON DELETE CASCADE,
-      product_id INT NOT NULL REFERENCES marketplace_products(id) ON DELETE RESTRICT,
-      quantity INT NOT NULL CHECK (quantity > 0),
-      unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0)
-    );
-
-    -- ON-DEMAND ARTISAN SERVICES
-    CREATE TABLE IF NOT EXISTS artisan_profiles (
-      id SERIAL PRIMARY KEY,
-      user_id INT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      service_type VARCHAR(100) NOT NULL,
-      hourly_rate NUMERIC(12, 2) NOT NULL CHECK (hourly_rate >= 0),
-      bio TEXT,
-      is_available BOOLEAN DEFAULT TRUE,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS artisan_bookings (
-      id SERIAL PRIMARY KEY,
-      customer_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      artisan_id INT NOT NULL REFERENCES artisan_profiles(user_id) ON DELETE CASCADE,
-      booking_date DATE NOT NULL,
-      time_slot VARCHAR(50) NOT NULL,
-      status VARCHAR(50) NOT NULL DEFAULT 'REQUESTED',
-      agreed_cost NUMERIC(12, 2) NOT NULL CHECK (agreed_cost >= 0),
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-
-  `;
+    `;
 
   try {
     await pool.query(schemaQuery);
@@ -735,121 +748,149 @@ CREATE UNIQUE INDEX IF NOT EXISTS artisan_bookings_active_slot_unique
     throw err;
   }
 };
-
 // ==========================================
 // INITIAL SUPER ADMIN BOOTSTRAP
 // ==========================================
 
+
 const bootstrapSuperAdmin = async () => {
-  const email = process.env.FAGA_SUPER_ADMIN_EMAIL;
-  const password = process.env.FAGA_SUPER_ADMIN_PASSWORD;
+  const email = String(
+    process.env.FAGA_SUPER_ADMIN_EMAIL || ''
+  ).trim().toLowerCase();
+
+  const password =
+    process.env.FAGA_SUPER_ADMIN_PASSWORD || '';
+
   const enabled =
     process.env.FAGA_SUPER_ADMIN_BOOTSTRAP === 'true';
 
+  // Normal production startup must not create or promote admins.
   if (!enabled) {
+    console.log(
+      'Super Admin bootstrap disabled; existing roles unchanged.'
+    );
     return;
   }
 
   if (!email || !password) {
     throw new Error(
-      'FAGA_SUPER_ADMIN_EMAIL and FAGA_SUPER_ADMIN_PASSWORD are required when Super Admin bootstrap is enabled.'
+      'Super Admin bootstrap requires FAGA_SUPER_ADMIN_EMAIL and FAGA_SUPER_ADMIN_PASSWORD.'
     );
   }
 
+  if (password.length < 16) {
+    throw new Error(
+      'Super Admin bootstrap password must be at least 16 characters.'
+    );
+  }
+
+  const client = await pool.connect();
+
   try {
-    const existingUser = await pool.query(
-      'SELECT id, role, is_active FROM users WHERE email = $1',
+    await client.query('BEGIN');
+
+    // Lock an existing account so bootstrap cannot silently
+    // promote or reactivate an ordinary/inactive user.
+    const existing = await client.query(
+      `SELECT id, role, is_active
+       FROM users
+       WHERE LOWER(email) = $1
+       FOR UPDATE`,
       [email]
     );
 
-    let user;
-
-    if (existingUser.rows.length === 0) {
-      const hashedPassword =
-        await bcrypt.hash(password, 12);
-
-      const result = await pool.query(
-        `
-        INSERT INTO users (
-          name,
-          email,
-          password,
-          role,
-          is_active
-        )
-        VALUES ($1, $2, $3, 'super_admin', true)
-        RETURNING id, name, email, role, is_active
-        `,
-        [
-          'FAGA Super Administrator',
-          email,
-          hashedPassword
-        ]
-      );
-
-      user = result.rows[0];
-
-      console.log(
-        `Super Admin account created: ${email}`
-      );
-    } else {
-      user = existingUser.rows[0];
+    if (existing.rows.length > 0) {
+      const user = existing.rows[0];
 
       if (
         user.role !== 'super_admin' ||
-        !user.is_active
+        user.is_active !== true
       ) {
-        await pool.query(
-          `
-          UPDATE users
-          SET
-            role = 'super_admin',
-            is_active = true,
-            updated_at = CURRENT_TIMESTAMP
-          WHERE id = $1
-          `,
-          [user.id]
-        );
-
-        user.role = 'super_admin';
-        user.is_active = true;
-
-        console.log(
-          `Existing account elevated to Super Admin: ${email}`
+        throw new Error(
+          'Bootstrap refused: the configured email already belongs to a non-super-admin or inactive account. No account was changed.'
         );
       }
+
+      // Verify the admin record without reactivating or modifying it.
+      const adminRecord = await client.query(
+        `SELECT user_id
+         FROM admin_accounts
+         WHERE user_id = $1
+           AND admin_role = 'super_admin'
+           AND is_active = true`,
+        [user.id]
+      );
+
+      if (adminRecord.rows.length === 0) {
+        throw new Error(
+          'Bootstrap refused: the existing super-admin account has no active matching admin record. Review and repair it manually.'
+        );
+      }
+
+      await client.query('COMMIT');
+
+      console.log(
+        'Existing active Super Admin verified; no changes made.'
+      );
+
+      return;
     }
 
-    await pool.query(
-      `
-      INSERT INTO admin_accounts (
-        user_id,
-        admin_role,
-        created_by,
-        is_active
-      )
-      VALUES ($1, 'super_admin', NULL, true)
-      ON CONFLICT (user_id)
-      DO UPDATE SET
-        admin_role = 'super_admin',
-        is_active = true,
-        updated_at = CURRENT_TIMESTAMP
-      `,
-      [user.id]
+    // Create an account only if the email does not already exist.
+    // Never use bootstrap to promote an existing ordinary account.
+    const hashedPassword = await bcrypt.hash(password, 12);
+
+    const result = await client.query(
+      `INSERT INTO users (
+         name,
+         email,
+         password,
+         role,
+         is_active
+       )
+       VALUES (
+         'FAGA Super Administrator',
+         $1,
+         $2,
+         'super_admin',
+         true
+       )
+       RETURNING id`,
+      [email, hashedPassword]
     );
 
+    const userId = result.rows[0].id;
+
+    await client.query(
+      `INSERT INTO admin_accounts (
+         user_id,
+         admin_role,
+         created_by,
+         is_active
+       )
+       VALUES ($1, 'super_admin', NULL, true)`,
+      [userId]
+    );
+
+    await client.query('COMMIT');
+
     console.log(
-      `Super Admin bootstrap completed for ${email}`
+      'Initial Super Admin account created successfully.'
     );
   } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+
     console.error(
       'Super Admin bootstrap failed:',
       error.message
     );
 
     throw error;
+  } finally {
+    client.release();
   }
 };
+
 
 // ==========================================
 // DATABASE STARTUP SEQUENCE
@@ -872,6 +913,35 @@ const startDatabase = async () => {
     process.exit(1);
   }
 };
+
+// ==========================================
+// SUPER ADMIN AUTHORIZATION GUARD
+// ==========================================
+
+function authorizeSuperAdmin(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required.'
+    });
+  }
+
+  const role = String(req.user.role || '').toLowerCase();
+
+  const validSuperAdmin =
+    role === 'super_admin' &&
+    req.user.admin_account_active === true &&
+    String(req.user.admin_account_role || '').toLowerCase() === 'super_admin';
+
+  if (!validSuperAdmin) {
+    return res.status(403).json({
+      success: false,
+      message: 'Only an active Super Administrator can perform this action.'
+    });
+  }
+
+  return next();
+}
 
 // ==========================================
 // AUTHENTICATION GUARD
@@ -921,14 +991,20 @@ const authenticateToken = async (
       await pool.query(
         `
         SELECT
-          id,
-          name,
-          email,
-          phone,
-          role,
-          is_active
-        FROM users
-        WHERE id = $1
+          u.id,
+          u.name,
+          u.email,
+          u.phone,
+          u.role,
+          u.is_active,
+          u.must_change_password,
+          aa.id AS admin_account_id,
+          aa.admin_role AS admin_account_role,
+          aa.is_active AS admin_account_active
+        FROM users u
+        LEFT JOIN admin_accounts aa
+          ON aa.user_id = u.id
+        WHERE u.id = $1
         LIMIT 1
         `,
         [decoded.id]
@@ -950,6 +1026,47 @@ const authenticateToken = async (
       return res.status(403).json({
         message:
           'This user account is currently inactive.'
+      });
+    }
+
+    const authenticatedRole =
+      String(user.role || '').toLowerCase();
+
+    if (['admin', 'super_admin'].includes(authenticatedRole)) {
+      const adminRecordValid =
+        user.admin_account_id &&
+        user.admin_account_active === true &&
+        String(user.admin_account_role || '').toLowerCase() === authenticatedRole;
+
+      if (!adminRecordValid) {
+        console.warn(
+          `[SECURITY-ALERT] Administrator access denied for user ${user.id}: invalid or inactive admin account.`
+        );
+
+        return res.status(403).json({
+          message: 'Administrator account is inactive or not authorized.'
+        });
+      }
+    }
+
+    // Restrict temporary-password sessions to the password-change endpoint.
+    const passwordChangePath =
+      req.method === 'POST' &&
+      req.originalUrl.split('?')[0] === '/api/auth/change-password';
+
+    if (user.must_change_password === true && !passwordChangePath) {
+      return res.status(403).json({
+        success: false,
+        code: 'PASSWORD_CHANGE_REQUIRED',
+        message: 'You must change your temporary password before accessing this resource.'
+      });
+    }
+
+    if (decoded.pwdChangeOnly === true && user.must_change_password !== true) {
+      return res.status(401).json({
+        success: false,
+        code: 'TEMPORARY_SESSION_EXPIRED',
+        message: 'Your temporary session has expired. Please log in again.'
       });
     }
 
@@ -976,7 +1093,7 @@ const authenticateToken = async (
 // ==========================================
 
 // LOGIN
-app.post('/api/login', async (req, res) => {
+app.post('/api/login', loginLimiter, async (req, res) => {
 
   const {
     email,
@@ -1004,7 +1121,8 @@ app.post('/api/login', async (req, res) => {
           email,
           password,
           role,
-          is_active
+          is_active,
+          must_change_password
         FROM users
         WHERE LOWER(email) = LOWER($1)
         LIMIT 1
@@ -1047,7 +1165,8 @@ app.post('/api/login', async (req, res) => {
         {
           id: user.id,
           email: user.email,
-          role: user.role
+          role: user.role,
+          pwdChangeOnly: user.must_change_password === true
         },
         JWT_SECRET,
         {
@@ -1057,6 +1176,7 @@ app.post('/api/login', async (req, res) => {
 
     return res.json({
       success: true,
+      mustChangePassword: user.must_change_password === true,
       token,
       user: {
         id: user.id,
@@ -1084,7 +1204,7 @@ app.post('/api/login', async (req, res) => {
 // REGISTER
 // ==========================================
 
-app.post('/api/register', async (req, res) => {
+app.post('/api/register', registerLimiter, async (req, res) => {
 
   const {
     name,
@@ -1317,6 +1437,152 @@ app.use(
 );
 
 // ==========================================
+app.post('/api/auth/change-password', async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+
+  if (
+    typeof currentPassword !== 'string' ||
+    !currentPassword ||
+    typeof newPassword !== 'string' ||
+    !newPassword
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Current password and new password are required.'
+    });
+  }
+
+  if (
+    newPassword.length < 12 ||
+    Buffer.byteLength(newPassword, 'utf8') > 72
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'New password must be at least 12 characters and no more than 72 UTF-8 bytes.'
+    });
+  }
+
+  let client;
+  let transactionStarted = false;
+
+  try {
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const result = await client.query(
+      `
+      SELECT password, must_change_password
+      FROM users
+      WHERE id = $1
+        AND is_active = true
+      FOR UPDATE
+      `,
+      [req.user.id]
+    );
+
+    if (!result.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(401).json({
+        success: false,
+        message: 'User account is unavailable. Please log in again.'
+      });
+    }
+
+    const user = result.rows[0];
+
+    if (user.must_change_password !== true) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(409).json({
+        success: false,
+        message: 'No temporary password change is pending. Please log in again.'
+      });
+    }
+
+    const currentPasswordMatches = await bcrypt.compare(
+      currentPassword,
+      user.password
+    );
+
+    if (!currentPasswordMatches) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(401).json({
+        success: false,
+        message: 'Current password is incorrect.'
+      });
+    }
+
+    const newPasswordMatches = await bcrypt.compare(
+      newPassword,
+      user.password
+    );
+
+    if (newPasswordMatches) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(422).json({
+        success: false,
+        message: 'Your new password must be different from your temporary password.'
+      });
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 12);
+
+    const updateResult = await client.query(
+      `
+      UPDATE users
+      SET
+        password = $1,
+        must_change_password = false,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = $2
+        AND must_change_password = true
+      `,
+      [hashedPassword, req.user.id]
+    );
+
+    if (updateResult.rowCount !== 1) {
+      throw new Error('Password update could not be completed safely.');
+    }
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+      message: 'Password changed successfully. Please log in again with your new password.'
+    });
+
+  } catch (error) {
+    if (client && transactionStarted) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error(
+      'Password change error:',
+      error.message
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to change password right now. Please try again.'
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
 // CURRENT USER
 // ==========================================
 
@@ -4429,14 +4695,18 @@ app.post(
 
 
       if (
-        rideStatus === 'COMPLETED' ||
-        rideStatus === 'CANCELLED'
+        ![
+          'DRIVER_ASSIGNED',
+          'DRIVER_ARRIVING',
+          'DRIVER_ARRIVED',
+          'IN_PROGRESS'
+        ].includes(rideStatus)
       ) {
 
         return res.status(409).json({
           success: false,
           message:
-            'GPS tracking is no longer active for this ride.'
+            'GPS tracking is not active for this ride status.'
         });
 
       }
@@ -4870,6 +5140,55 @@ app.post(
             'You must be online before accepting a ride.'
         });
       }
+      // Enforce one active job per rider across FAGA.
+      const activeRide = await client.query(
+        `
+        SELECT id
+        FROM rides
+        WHERE driver_id = $1
+          AND status IN (
+            'DRIVER_ASSIGNED',
+            'DRIVER_ARRIVING',
+            'DRIVER_ARRIVED',
+            'IN_PROGRESS'
+          )
+        LIMIT 1
+        `,
+        [req.user.id]
+      );
+
+      if (activeRide.rows.length > 0) {
+        await client.query('ROLLBACK');
+
+        return res.status(409).json({
+          success: false,
+          message: 'You already have an active ride.'
+        });
+      }
+
+      const activeDelivery = await client.query(
+        `
+        SELECT id
+        FROM deliveries
+        WHERE rider_id = $1
+          AND status IN (
+            'ASSIGNED',
+            'PICKED_UP',
+            'IN_TRANSIT'
+          )
+        LIMIT 1
+        `,
+        [req.user.id]
+      );
+
+      if (activeDelivery.rows.length > 0) {
+        await client.query('ROLLBACK');
+
+        return res.status(409).json({
+          success: false,
+          message: 'You already have an active delivery.'
+        });
+      }
 
 
       // ---------------------------------------------------
@@ -5287,113 +5606,141 @@ app.patch(
   authorizeRoles('rider'),
   async (req, res) => {
 
-    const available =
-      req.body.available;
+    const available = req.body.available;
 
-
-    if (
-      typeof available !== 'boolean'
-    ) {
-
+    if (typeof available !== 'boolean') {
       return res.status(422).json({
         success: false,
-        message:
-          'Availability must be true or false.'
+        message: 'Availability must be true or false.'
       });
     }
 
+    let client;
 
     try {
+      client = await pool.connect();
 
-      // Do not allow a rider to go offline
-      // while actively carrying a ride.
+      await client.query('BEGIN');
+
+      // Lock the rider account to serialize availability
+      // changes with ride and delivery acceptance.
+      const riderResult = await client.query(
+        `
+        SELECT id
+        FROM users
+        WHERE id = $1
+          AND role = 'rider'
+        FOR UPDATE
+        `,
+        [req.user.id]
+      );
+
+      if (riderResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+
+        return res.status(404).json({
+          success: false,
+          message: 'Rider account not found.'
+        });
+      }
 
       if (!available) {
+        const activeRide = await client.query(
+          `
+          SELECT id
+          FROM rides
+          WHERE driver_id = $1
+            AND status IN (
+              'DRIVER_ASSIGNED',
+              'DRIVER_ARRIVING',
+              'DRIVER_ARRIVED',
+              'IN_PROGRESS'
+            )
+          LIMIT 1
+          `,
+          [req.user.id]
+        );
 
-        const activeRide =
-          await pool.query(
-            `
-            SELECT id
-
-            FROM rides
-
-            WHERE driver_id = $1
-
-              AND status IN (
-                'DRIVER_ASSIGNED',
-                'DRIVER_ARRIVING',
-                'DRIVER_ARRIVED',
-                'IN_PROGRESS'
-              )
-
-            LIMIT 1
-            `,
-            [req.user.id]
-          );
-
-
-        if (
-          activeRide.rows.length > 0
-        ) {
+        if (activeRide.rows.length > 0) {
+          await client.query('ROLLBACK');
 
           return res.status(409).json({
             success: false,
-            message:
-              'You cannot go offline while a ride is active.'
+            message: 'You cannot go offline while a ride is active.'
+          });
+        }
+
+        const activeDelivery = await client.query(
+          `
+          SELECT id
+          FROM deliveries
+          WHERE rider_id = $1
+            AND status IN (
+              'ASSIGNED',
+              'PICKED_UP',
+              'IN_TRANSIT'
+            )
+          LIMIT 1
+          `,
+          [req.user.id]
+        );
+
+        if (activeDelivery.rows.length > 0) {
+          await client.query('ROLLBACK');
+
+          return res.status(409).json({
+            success: false,
+            message: 'You cannot go offline while a delivery is active.'
           });
         }
       }
 
+      const result = await client.query(
+        `
+        UPDATE users
+        SET
+          rider_available = $1,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+          AND role = 'rider'
+        RETURNING
+          id,
+          name,
+          email,
+          role,
+          rider_available AS "riderAvailable"
+        `,
+        [
+          available,
+          req.user.id
+        ]
+      );
 
-      const result =
-        await pool.query(
-          `
-          UPDATE users
-
-          SET
-            rider_available = $1,
-            updated_at = CURRENT_TIMESTAMP
-
-          WHERE id = $2
-            AND role = 'rider'
-
-          RETURNING
-            id,
-            name,
-            email,
-            role,
-            rider_available AS "riderAvailable"
-          `,
-          [
-            available,
-            req.user.id
-          ]
-        );
-
-
-      if (
-        result.rows.length === 0
-      ) {
+      if (result.rows.length === 0) {
+        await client.query('ROLLBACK');
 
         return res.status(404).json({
           success: false,
-          message:
-            'Rider account not found.'
+          message: 'Rider account not found.'
         });
       }
 
+      await client.query('COMMIT');
 
       return res.json({
         success: true,
-        message:
-          available
-            ? 'You are now online.'
-            : 'You are now offline.',
-        rider:
-          result.rows[0]
+        message: available
+          ? 'You are now online.'
+          : 'You are now offline.',
+        rider: result.rows[0]
       });
 
     } catch (error) {
+      if (client) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (_) {}
+      }
 
       console.error(
         'FAGA rider availability error:',
@@ -5402,1735 +5749,13 @@ app.patch(
 
       return res.status(500).json({
         success: false,
-        message:
-          'Unable to update rider availability.'
-      });
-    }
-  }
-);
-
-// ==================================================
-// CUSTOMER PROFILE
-// ==================================================
-
-app.get('/api/profile', (req, res) => {
-  res.json(req.user);
-});
-
-
-app.patch('/api/profile', async (req, res) => {
-
-  const fields =
-    Object.keys(req.body);
-
-  const values =
-    Object.values(req.body);
-
-  if (
-    fields.length === 0
-  ) {
-
-    return res.status(400).json({
-      error:
-        'No update data provided.'
-    });
-  }
-
-  /*
-   * Only allow safe profile fields.
-   *
-   * Do NOT allow the client to modify:
-   * - id
-   * - role
-   * - password
-   * - is_active
-   */
-
-  const allowedFields = [
-    'name',
-    'phone'
-  ];
-
-  const safeFields =
-    fields.filter(
-      field =>
-        allowedFields.includes(field)
-    );
-
-  if (
-    safeFields.length === 0
-  ) {
-
-    return res.status(400).json({
-      error:
-        'No valid profile fields provided.'
-    });
-  }
-
-  const safeValues =
-    safeFields.map(
-      field =>
-        req.body[field]
-    );
-
-  const setClause =
-    safeFields
-      .map(
-        (field, index) =>
-          `${field} = $${index + 1}`
-      )
-      .join(', ');
-
-  safeValues.push(
-    req.user.id
-  );
-
-  try {
-
-    const result =
-      await pool.query(
-        `
-        UPDATE users
-
-        SET
-          ${setClause},
-          updated_at = CURRENT_TIMESTAMP
-
-        WHERE id = $${safeFields.length + 1}
-
-        RETURNING
-          id,
-          name,
-          email,
-          phone,
-          role
-        `,
-        safeValues
-      );
-
-    if (
-      result.rows.length === 0
-    ) {
-
-      return res.status(404).json({
-        error:
-          'User profile not found.'
-      });
-    }
-
-    return res.json({
-      success: true,
-      user:
-        result.rows[0]
-    });
-
-  } catch (error) {
-
-    console.error(
-      'FAGA profile update error:',
-      error
-    );
-
-    return res.status(400).json({
-      error:
-        error.message
-    });
-  }
-});
-
-
-// ==================================================
-// CUSTOMER ADDRESS MANAGEMENT
-// ==================================================
-
-app.get(
-  '/api/addresses',
-  async (req, res) => {
-
-    try {
-
-      const result =
-        await pool.query(
-          `
-          SELECT
-            id,
-
-            address_line
-              AS "addressLine",
-
-            city,
-
-            is_default
-              AS "isDefault"
-
-          FROM addresses
-
-          WHERE user_id = $1
-
-          ORDER BY
-            is_default DESC,
-            id DESC
-          `,
-          [req.user.id]
-        );
-
-      return res.json(
-        result.rows
-      );
-
-    } catch (error) {
-
-      console.error(
-        'FAGA address retrieval error:',
-        error
-      );
-
-      return res.status(500).json({
-        error:
-          'Unable to retrieve addresses.'
-      });
-    }
-  }
-);
-
-
-app.post(
-  '/api/addresses',
-  async (req, res) => {
-
-    const {
-      addressLine,
-      city
-    } = req.body;
-
-    if (
-      !addressLine ||
-      !String(addressLine).trim()
-    ) {
-
-      return res.status(422).json({
-        error:
-          'Address is required.'
-      });
-    }
-
-    try {
-
-      const result =
-        await pool.query(
-          `
-          INSERT INTO addresses (
-            user_id,
-            address_line,
-            city
-          )
-
-          VALUES (
-            $1,
-            $2,
-            $3
-          )
-
-          RETURNING
-            id,
-
-            address_line
-              AS "addressLine",
-
-            city,
-
-            is_default
-              AS "isDefault"
-          `,
-          [
-            req.user.id,
-
-            String(
-              addressLine
-            ).trim(),
-
-            city
-              ? String(city).trim()
-              : null
-          ]
-        );
-
-      return res.status(201).json({
-        success: true,
-        address:
-          result.rows[0]
-      });
-
-    } catch (error) {
-
-      console.error(
-        'FAGA address creation error:',
-        error
-      );
-
-      return res.status(500).json({
-        error:
-          'Unable to save address.'
-      });
-    }
-  }
-);
-
-
-app.patch(
-  '/api/addresses/:id/default',
-  async (req, res) => {
-
-    const addressId =
-      Number.parseInt(
-        req.params.id,
-        10
-      );
-
-    if (
-      !Number.isInteger(
-        addressId
-      )
-    ) {
-
-      return res.status(422).json({
-        error:
-          'Invalid address ID.'
-      });
-    }
-
-    const client =
-      await pool.connect();
-
-    try {
-
-      await client.query(
-        'BEGIN'
-      );
-
-      /*
-       * Remove default status from
-       * all addresses belonging to
-       * this customer.
-       */
-
-      await client.query(
-        `
-        UPDATE addresses
-
-        SET
-          is_default = false
-
-        WHERE user_id = $1
-        `,
-        [req.user.id]
-      );
-
-
-      /*
-       * Set the selected address
-       * as default.
-       */
-
-      const result =
-        await client.query(
-          `
-          UPDATE addresses
-
-          SET
-            is_default = true
-
-          WHERE
-            id = $1
-
-            AND user_id = $2
-
-          RETURNING
-            id,
-
-            address_line
-              AS "addressLine",
-
-            city,
-
-            is_default
-              AS "isDefault"
-          `,
-          [
-            addressId,
-            req.user.id
-          ]
-        );
-
-
-      if (
-        result.rows.length === 0
-      ) {
-
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return res.status(404).json({
-          error:
-            'Address not found.'
-        });
-      }
-
-
-      await client.query(
-        'COMMIT'
-      );
-
-
-      return res.json({
-        success: true,
-
-        address:
-          result.rows[0]
-      });
-
-    } catch (error) {
-
-      await client.query(
-        'ROLLBACK'
-      );
-
-      console.error(
-        'FAGA default address error:',
-        error
-      );
-
-      return res.status(400).json({
-        error:
-          error.message
+        message: 'Unable to update rider availability.'
       });
 
     } finally {
-
-      client.release();
-
-    }
-  }
-);
-
-
-// ==================================================
-// FAGA DISPATCH DELIVERY ENGINE
-// ==================================================
-//
-// Create a delivery request and search for
-// available dispatch riders.
-//
-// ==================================================
-
-app.post(
-  '/api/deliveries',
-  async (req, res) => {
-
-    const {
-      pickup,
-      destination,
-      package: packageInfo,
-      recipient
-    } = req.body;
-
-
-    // ------------------------------------------
-    // VALIDATE PICKUP
-    // ------------------------------------------
-
-    if (
-      !pickup ||
-      !pickup.address ||
-      typeof pickup.latitude !== 'number' ||
-      typeof pickup.longitude !== 'number'
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Valid pickup address and coordinates are required.'
-      });
-    }
-
-
-    // ------------------------------------------
-    // VALIDATE DESTINATION
-    // ------------------------------------------
-
-    if (
-      !destination ||
-      !destination.address ||
-      typeof destination.latitude !== 'number' ||
-      typeof destination.longitude !== 'number'
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Valid destination address and coordinates are required.'
-      });
-    }
-
-
-    // ------------------------------------------
-    // VALIDATE RECIPIENT
-    // ------------------------------------------
-
-    if (
-      !recipient ||
-      !recipient.name ||
-      !recipient.phone
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Recipient name and phone number are required.'
-      });
-    }
-
-
-    // ------------------------------------------
-    // PACKAGE INFORMATION
-    // ------------------------------------------
-
-    const packageDescription =
-      packageInfo?.description ||
-      'General package';
-
-    const packageType =
-      packageInfo?.type ||
-      'general';
-
-    const packageWeight =
-      Number(
-        packageInfo?.weight
-      ) || 1;
-
-
-    if (
-      packageWeight <= 0
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Package weight must be greater than zero.'
-      });
-    }
-
-
-    // ------------------------------------------
-    // COORDINATE VALIDATION
-    // ------------------------------------------
-
-    if (
-      pickup.latitude < -90 ||
-      pickup.latitude > 90 ||
-
-      pickup.longitude < -180 ||
-      pickup.longitude > 180 ||
-
-      destination.latitude < -90 ||
-      destination.latitude > 90 ||
-
-      destination.longitude < -180 ||
-      destination.longitude > 180
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Invalid geographic coordinates.'
-      });
-    }
-
-
-    // ------------------------------------------
-    // HAVERSINE DISTANCE
-    // ------------------------------------------
-
-    const toRadians =
-      value =>
-        value *
-        Math.PI /
-        180;
-
-    const earthRadiusKm =
-      6371;
-
-
-    const latitudeDifference =
-      toRadians(
-        destination.latitude -
-        pickup.latitude
-      );
-
-
-    const longitudeDifference =
-      toRadians(
-        destination.longitude -
-        pickup.longitude
-      );
-
-
-    const a =
-      Math.sin(
-        latitudeDifference / 2
-      ) ** 2 +
-
-      Math.cos(
-        toRadians(
-          pickup.latitude
-        )
-      ) *
-
-      Math.cos(
-        toRadians(
-          destination.latitude
-        )
-      ) *
-
-      Math.sin(
-        longitudeDifference / 2
-      ) ** 2;
-
-
-    const distanceKm =
-      earthRadiusKm *
-      2 *
-      Math.atan2(
-        Math.sqrt(a),
-        Math.sqrt(1 - a)
-      );
-
-
-    // ------------------------------------------
-    // SERVER-SIDE DELIVERY PRICING
-    // ------------------------------------------
-
-    const baseFare =
-      1500;
-
-    const perKm =
-      250;
-
-
-    const calculatedFee =
-      baseFare +
-      (
-        distanceKm *
-        perKm
-      );
-
-
-    const deliveryFee =
-      Math.round(
-        calculatedFee / 50
-      ) * 50;
-
-
-    // ------------------------------------------
-    // TRANSACTION
-    // ------------------------------------------
-
-    const client =
-      await pool.connect();
-
-    try {
-
-      await client.query(
-        'BEGIN'
-      );
-
-
-      // ----------------------------------------
-      // CREATE DELIVERY
-      // ----------------------------------------
-
-      const deliveryResult =
-        await client.query(
-          `
-          INSERT INTO deliveries (
-
-            customer_id,
-
-            status,
-
-            pickup_address,
-            pickup_latitude,
-            pickup_longitude,
-
-            dropoff_address,
-            dropoff_latitude,
-            dropoff_longitude,
-
-            package_description,
-            package_type,
-            package_weight,
-
-            recipient_name,
-            recipient_phone,
-
-            distance_km,
-            delivery_fee,
-
-            requested_at,
-            updated_at
-
-          )
-
-          VALUES (
-
-            $1,
-            'PENDING',
-
-            $2,
-            $3,
-            $4,
-
-            $5,
-            $6,
-            $7,
-
-            $8,
-            $9,
-            $10,
-
-            $11,
-            $12,
-
-            $13,
-            $14,
-
-            CURRENT_TIMESTAMP,
-            CURRENT_TIMESTAMP
-          )
-
-          RETURNING
-
-            id,
-
-            customer_id
-              AS "customerId",
-
-            status,
-
-            pickup_address
-              AS "pickupAddress",
-
-            pickup_latitude
-              AS "pickupLatitude",
-
-            pickup_longitude
-              AS "pickupLongitude",
-
-            dropoff_address
-              AS "dropoffAddress",
-
-            dropoff_latitude
-              AS "dropoffLatitude",
-
-            dropoff_longitude
-              AS "dropoffLongitude",
-
-            package_description
-              AS "packageDescription",
-
-            package_type
-              AS "packageType",
-
-            package_weight
-              AS "packageWeight",
-
-            recipient_name
-              AS "recipientName",
-
-            recipient_phone
-              AS "recipientPhone",
-
-            distance_km
-              AS "distanceKm",
-
-            delivery_fee
-              AS "deliveryFee",
-
-            requested_at
-              AS "requestedAt"
-          `,
-
-          [
-            req.user.id,
-
-            String(
-              pickup.address
-            ).trim(),
-
-            pickup.latitude,
-            pickup.longitude,
-
-            String(
-              destination.address
-            ).trim(),
-
-            destination.latitude,
-            destination.longitude,
-
-            packageDescription,
-
-            packageType,
-
-            packageWeight,
-
-            String(
-              recipient.name
-            ).trim(),
-
-            String(
-              recipient.phone
-            ).trim(),
-
-            Number(
-              distanceKm.toFixed(2)
-            ),
-
-            deliveryFee
-          ]
-        );
-
-
-      const delivery =
-        deliveryResult.rows[0];
-
-
-      // ----------------------------------------
-      // FIND AVAILABLE RIDERS
-      // ----------------------------------------
-
-      const ridersResult =
-        await client.query(
-          `
-          SELECT
-            id,
-            name,
-            email
-
-          FROM users
-
-          WHERE
-            role = 'rider'
-
-            AND is_active = true
-
-            AND id <> $1
-
-          ORDER BY
-            id ASC
-
-          LIMIT 10
-          `,
-          [req.user.id]
-        );
-
-
-      // ----------------------------------------
-      // CREATE RIDER OFFERS
-      // ----------------------------------------
-
-      for (
-        const rider
-        of ridersResult.rows
-      ) {
-
-        await client.query(
-          `
-          INSERT INTO delivery_matches (
-            delivery_id,
-            rider_id,
-            status
-          )
-
-          VALUES (
-            $1,
-            $2,
-            'OFFERED'
-          )
-
-          ON CONFLICT (
-            delivery_id,
-            rider_id
-          )
-
-          DO NOTHING
-          `,
-          [
-            delivery.id,
-            rider.id
-          ]
-        );
+      if (client) {
+        client.release();
       }
-
-
-      await client.query(
-        'COMMIT'
-      );
-
-
-      return res.status(201).json({
-
-        success: true,
-
-        message:
-          ridersResult.rows.length > 0
-            ? 'Delivery request created. Searching for a dispatch rider.'
-            : 'Delivery request created. No available rider was found yet.',
-
-        delivery,
-
-        ridersContacted:
-          ridersResult.rows.length
-
-      });
-
-
-    } catch (error) {
-
-      await client.query(
-        'ROLLBACK'
-      );
-
-      console.error(
-        'FAGA delivery creation error:',
-        error
-      );
-
-      return res.status(500).json({
-
-        error:
-          'Unable to create delivery request.',
-
-        details:
-          process.env.NODE_ENV === 'production'
-            ? undefined
-            : error.message
-
-      });
-
-    } finally {
-
-      client.release();
-
-    }
-  }
-);
-
-
-// ==================================================
-// GET MY DELIVERIES
-// ==================================================
-
-app.get(
-  '/api/deliveries',
-  async (req, res) => {
-
-    try {
-
-      const result =
-        await pool.query(
-          `
-          SELECT
-
-            id,
-
-            customer_id
-              AS "customerId",
-
-            rider_id
-              AS "riderId",
-
-            status,
-
-            pickup_address
-              AS "pickupAddress",
-
-            pickup_latitude
-              AS "pickupLatitude",
-
-            pickup_longitude
-              AS "pickupLongitude",
-
-            dropoff_address
-              AS "dropoffAddress",
-
-            dropoff_latitude
-              AS "dropoffLatitude",
-
-            dropoff_longitude
-              AS "dropoffLongitude",
-
-            package_description
-              AS "packageDescription",
-
-            package_type
-              AS "packageType",
-
-            package_weight
-              AS "packageWeight",
-
-            recipient_name
-              AS "recipientName",
-
-            recipient_phone
-              AS "recipientPhone",
-
-            distance_km
-              AS "distanceKm",
-
-            delivery_fee
-              AS "deliveryFee",
-
-            requested_at
-              AS "requestedAt",
-
-            accepted_at
-              AS "acceptedAt",
-
-            picked_up_at
-              AS "pickedUpAt",
-
-            delivered_at
-              AS "deliveredAt",
-
-            cancelled_at
-              AS "cancelledAt"
-
-          FROM deliveries
-
-          WHERE customer_id = $1
-
-          ORDER BY
-            created_at DESC
-          `,
-          [req.user.id]
-        );
-
-
-      return res.json(
-        result.rows
-      );
-
-    } catch (error) {
-
-      console.error(
-        'FAGA delivery history error:',
-        error
-      );
-
-      return res.status(500).json({
-        error:
-          'Unable to retrieve deliveries.'
-      });
-    }
-  }
-);
-
-
-// ==================================================
-// GET ONE DELIVERY
-// ==================================================
-
-app.get(
-  '/api/deliveries/:id',
-  async (req, res) => {
-
-    const deliveryId =
-      Number.parseInt(
-        req.params.id,
-        10
-      );
-
-
-    if (
-      !Number.isInteger(
-        deliveryId
-      )
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Invalid delivery ID.'
-      });
-    }
-
-
-    try {
-
-      const result =
-        await pool.query(
-          `
-          SELECT
-
-            d.*,
-
-            u.name
-              AS "riderName",
-
-            u.email
-              AS "riderEmail"
-
-          FROM deliveries d
-
-          LEFT JOIN users u
-            ON u.id = d.rider_id
-
-          WHERE
-            d.id = $1
-
-            AND (
-              d.customer_id = $2
-              OR d.rider_id = $2
-            )
-          `,
-          [
-            deliveryId,
-            req.user.id
-          ]
-        );
-
-
-      if (
-        result.rows.length === 0
-      ) {
-
-        return res.status(404).json({
-          error:
-            'Delivery not found.'
-        });
-      }
-
-
-      return res.json(
-        result.rows[0]
-      );
-
-    } catch (error) {
-
-      console.error(
-        'FAGA delivery lookup error:',
-        error
-      );
-
-      return res.status(500).json({
-        error:
-          'Unable to retrieve delivery.'
-      });
-    }
-  }
-);
-
-
-// ==================================================
-// RIDER: VIEW DELIVERY OFFERS
-// ==================================================
-
-app.get(
-  '/api/rider/delivery-offers',
-
-  authorizeRoles('rider'),
-
-  async (req, res) => {
-
-    try {
-
-      const result =
-        await pool.query(
-          `
-          SELECT
-
-            dm.id
-              AS "matchId",
-
-            dm.delivery_id
-              AS "deliveryId",
-
-            dm.status
-              AS "matchStatus",
-
-            dm.offered_at
-              AS "offeredAt",
-
-            d.pickup_address
-              AS "pickupAddress",
-
-            d.dropoff_address
-              AS "dropoffAddress",
-
-            d.pickup_latitude
-              AS "pickupLatitude",
-
-            d.pickup_longitude
-              AS "pickupLongitude",
-
-            d.dropoff_latitude
-              AS "dropoffLatitude",
-
-            d.dropoff_longitude
-              AS "dropoffLongitude",
-
-            d.package_description
-              AS "packageDescription",
-
-            d.package_type
-              AS "packageType",
-
-            d.package_weight
-              AS "packageWeight",
-
-            d.distance_km
-              AS "distanceKm",
-
-            d.delivery_fee
-              AS "deliveryFee",
-
-            u.name
-              AS "customerName"
-
-          FROM delivery_matches dm
-
-          INNER JOIN deliveries d
-            ON d.id = dm.delivery_id
-
-          INNER JOIN users u
-            ON u.id = d.customer_id
-
-          WHERE
-            dm.rider_id = $1
-
-            AND dm.status = 'OFFERED'
-
-            AND d.status = 'PENDING'
-
-          ORDER BY
-            dm.offered_at DESC
-          `,
-          [req.user.id]
-        );
-
-
-      return res.json(
-        result.rows
-      );
-
-    } catch (error) {
-
-      console.error(
-        'FAGA rider delivery offers error:',
-        error
-      );
-
-      return res.status(500).json({
-        error:
-          'Unable to retrieve delivery offers.'
-      });
-    }
-  }
-);
-
-
-// ==================================================
-// RIDER: ACCEPT DELIVERY
-// ==================================================
-
-app.post(
-  '/api/rider/deliveries/:id/accept',
-
-  authorizeRoles('rider'),
-
-  async (req, res) => {
-
-    const deliveryId =
-      Number.parseInt(
-        req.params.id,
-        10
-      );
-
-
-    if (
-      !Number.isInteger(
-        deliveryId
-      )
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Invalid delivery ID.'
-      });
-    }
-
-
-    const client =
-      await pool.connect();
-
-
-    try {
-
-      await client.query(
-        'BEGIN'
-      );
-
-
-      /*
-       * Lock the delivery row.
-       *
-       * This prevents two riders from
-       * accepting the same delivery at
-       * exactly the same time.
-       */
-
-      const deliveryResult =
-        await client.query(
-          `
-          SELECT
-            id,
-            status
-
-          FROM deliveries
-
-          WHERE id = $1
-
-          FOR UPDATE
-          `,
-          [deliveryId]
-        );
-
-
-      if (
-        deliveryResult.rows.length === 0
-      ) {
-
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return res.status(404).json({
-          error:
-            'Delivery not found.'
-        });
-      }
-
-
-      const delivery =
-        deliveryResult.rows[0];
-
-
-      if (
-        delivery.status !== 'PENDING'
-      ) {
-
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return res.status(409).json({
-          error:
-            'This delivery is no longer available.'
-        });
-      }
-
-
-      /*
-       * Confirm that this specific
-       * rider actually received the offer.
-       */
-
-      const matchResult =
-        await client.query(
-          `
-          SELECT
-            id
-
-          FROM delivery_matches
-
-          WHERE
-            delivery_id = $1
-
-            AND rider_id = $2
-
-            AND status = 'OFFERED'
-
-          FOR UPDATE
-          `,
-          [
-            deliveryId,
-            req.user.id
-          ]
-        );
-
-
-      if (
-        matchResult.rows.length === 0
-      ) {
-
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return res.status(403).json({
-          error:
-            'This delivery offer is not available to you.'
-        });
-      }
-
-
-      // ----------------------------------------
-      // ASSIGN RIDER
-      // ----------------------------------------
-
-      const updateResult =
-        await client.query(
-          `
-          UPDATE deliveries
-
-          SET
-
-            rider_id = $1,
-
-            status = 'ASSIGNED',
-
-            accepted_at =
-              CURRENT_TIMESTAMP,
-
-            updated_at =
-              CURRENT_TIMESTAMP
-
-          WHERE id = $2
-
-          RETURNING *
-          `,
-          [
-            req.user.id,
-            deliveryId
-          ]
-        );
-
-
-      // ----------------------------------------
-      // MARK THIS OFFER ACCEPTED
-      // ----------------------------------------
-
-      await client.query(
-        `
-        UPDATE delivery_matches
-
-        SET
-
-          status = 'ACCEPTED',
-
-          responded_at =
-            CURRENT_TIMESTAMP
-
-        WHERE
-          delivery_id = $1
-
-          AND rider_id = $2
-        `,
-        [
-          deliveryId,
-          req.user.id
-        ]
-      );
-
-
-      // ----------------------------------------
-      // EXPIRE OTHER RIDER OFFERS
-      // ----------------------------------------
-
-      await client.query(
-        `
-        UPDATE delivery_matches
-
-        SET
-
-          status = 'EXPIRED',
-
-          responded_at =
-            CURRENT_TIMESTAMP
-
-        WHERE
-          delivery_id = $1
-
-          AND rider_id <> $2
-
-          AND status = 'OFFERED'
-        `,
-        [
-          deliveryId,
-          req.user.id
-        ]
-      );
-
-
-      await client.query(
-        'COMMIT'
-      );
-
-
-      return res.json({
-
-        success: true,
-
-        message:
-          'Delivery accepted successfully.',
-
-        delivery:
-          updateResult.rows[0]
-
-      });
-
-
-    } catch (error) {
-
-      await client.query(
-        'ROLLBACK'
-      );
-
-      console.error(
-        'FAGA delivery acceptance error:',
-        error
-      );
-
-      return res.status(500).json({
-        error:
-          'Unable to accept delivery.'
-      });
-
-    } finally {
-
-      client.release();
-
-    }
-  }
-);
-
-
-// ==================================================
-// RIDER: DECLINE DELIVERY
-// ==================================================
-
-app.post(
-  '/api/rider/deliveries/:id/decline',
-
-  authorizeRoles('rider'),
-
-  async (req, res) => {
-
-    const deliveryId =
-      Number.parseInt(
-        req.params.id,
-        10
-      );
-
-
-    if (
-      !Number.isInteger(
-        deliveryId
-      )
-    ) {
-
-      return res.status(400).json({
-        error:
-          'Invalid delivery ID.'
-      });
-    }
-
-
-    try {
-
-      const result =
-        await pool.query(
-          `
-          UPDATE delivery_matches
-
-          SET
-
-            status = 'DECLINED',
-
-            responded_at =
-              CURRENT_TIMESTAMP
-
-          WHERE
-
-            delivery_id = $1
-
-            AND rider_id = $2
-
-            AND status = 'OFFERED'
-
-          RETURNING
-
-            id,
-
-            delivery_id
-              AS "deliveryId",
-
-            status
-          `,
-          [
-            deliveryId,
-            req.user.id
-          ]
-        );
-
-
-      if (
-        result.rows.length === 0
-      ) {
-
-        return res.status(404).json({
-          error:
-            'Active delivery offer not found.'
-        });
-      }
-
-
-      return res.json({
-
-        success: true,
-
-        message:
-          'Delivery offer declined.',
-
-        match:
-          result.rows[0]
-
-      });
-
-
-    } catch (error) {
-
-      console.error(
-        'FAGA delivery decline error:',
-        error
-      );
-
-      return res.status(500).json({
-        error:
-          'Unable to decline delivery.'
-      });
-    }
-  }
-);
-
-
-// ==================================================
-// ADMIN: ASSIGN RIDER TO DELIVERY
-// ==================================================
-
-app.patch(
-  '/api/deliveries/:id/assign-rider',
-
-  authorizeRoles('admin'),
-
-  async (req, res) => {
-
-    const riderId =
-      Number.parseInt(
-        req.body.riderId,
-        10
-      );
-
-    const deliveryId =
-      Number.parseInt(
-        req.params.id,
-        10
-      );
-
-
-    if (
-      !Number.isInteger(
-        riderId
-      ) ||
-      !Number.isInteger(
-        deliveryId
-      )
-    ) {
-
-      return res.status(422).json({
-        error:
-          'Valid rider ID and delivery ID are required.'
-      });
-    }
-
-
-    try {
-
-      const result =
-        await pool.query(
-          `
-          UPDATE deliveries
-
-          SET
-
-            rider_id = $1,
-
-            status = 'ASSIGNED',
-
-            updated_at =
-              CURRENT_TIMESTAMP
-
-          WHERE id = $2
-
-          RETURNING
-
-            id,
-
-            customer_id
-              AS "customerId",
-
-            rider_id
-              AS "riderId",
-
-            status,
-
-            pickup_address
-              AS "pickupAddress",
-
-            dropoff_address
-              AS "dropoffAddress"
-          `,
-          [
-            riderId,
-            deliveryId
-          ]
-        );
-
-
-      if (
-        result.rows.length === 0
-      ) {
-
-        return res.status(404).json({
-          error:
-            'Delivery not found.'
-        });
-      }
-
-
-      return res.json({
-        success: true,
-
-        delivery:
-          result.rows[0]
-      });
-
-    } catch (error) {
-
-      console.error(
-        'FAGA admin delivery assignment error:',
-        error
-      );
-
-      return res.status(400).json({
-        error:
-          error.message
-      });
     }
   }
 );
@@ -7138,111 +5763,123 @@ app.patch(
 // LIVE RIDER TELEMETRY
 // ==================================================
 
+
 app.post(
   '/api/telemetry/update',
   authorizeRoles('rider', 'admin'),
   async (req, res) => {
+    const { ride_id, latitude, longitude } = req.body || {};
 
-    const {
-      ride_id,
-      latitude,
-      longitude
-    } = req.body;
-
-    const rideId =
-      Number.parseInt(
-        ride_id,
-        10
-      );
-
-    const lat =
-      Number(latitude);
-
-    const lng =
-      Number(longitude);
+    const rideId = Number(ride_id);
+    const lat = Number(latitude);
+    const lng = Number(longitude);
 
     if (
-      !Number.isInteger(rideId) ||
+      !Number.isSafeInteger(rideId) ||
+      rideId <= 0 ||
       !Number.isFinite(lat) ||
       !Number.isFinite(lng)
     ) {
-
       return res.status(422).json({
-        error:
-          'Valid ride ID, latitude and longitude are required.'
+        error: 'Valid ride ID, latitude and longitude are required.'
       });
     }
 
-    if (
-      lat < -90 ||
-      lat > 90 ||
-      lng < -180 ||
-      lng > 180
-    ) {
-
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
       return res.status(422).json({
-        error:
-          'Invalid geographic coordinates.'
+        error: 'Invalid geographic coordinates.'
       });
     }
 
     try {
-
-      const result =
-        await pool.query(
+      // Confirm the delivery exists and is assigned to this rider.
+      // Admins retain the existing role permission.
+      if (req.user.role === 'rider') {
+        const deliveryResult = await pool.query(
           `
-          INSERT INTO telemetries (
-            delivery_id,
-            latitude,
-            longitude
-          )
-
-          VALUES (
-            $1,
-            $2,
-            $3
-          )
-
-          RETURNING
-            id,
-            delivery_id AS "deliveryId",
-            latitude,
-            longitude,
-            created_at AS "createdAt"
+          SELECT id, rider_id, status
+          FROM deliveries
+          WHERE id = $1
+          LIMIT 1
           `,
-          [
-            rideId,
-            lat,
-            lng
-          ]
+          [rideId]
         );
 
+        if (!deliveryResult.rows.length) {
+          return res.status(404).json({
+            error: 'Delivery not found.'
+          });
+        }
+
+        const delivery = deliveryResult.rows[0];
+
+        if (Number(delivery.rider_id) !== Number(req.user.id)) {
+          return res.status(403).json({
+            error: 'You are not authorized to update this delivery location.'
+          });
+        }
+
+        const allowedStatuses = new Set([
+          'ASSIGNED',
+          'PICKED_UP',
+          'IN_TRANSIT'
+        ]);
+
+        if (!allowedStatuses.has(String(delivery.status || '').toUpperCase())) {
+          return res.status(409).json({
+            error: 'Location updates are not allowed for this delivery status.'
+          });
+        }
+      } else {
+        // Even admins may only write telemetry for an existing delivery.
+        const deliveryResult = await pool.query(
+          'SELECT id FROM deliveries WHERE id = $1 LIMIT 1',
+          [rideId]
+        );
+
+        if (!deliveryResult.rows.length) {
+          return res.status(404).json({
+            error: 'Delivery not found.'
+          });
+        }
+      }
+
+      const result = await pool.query(
+        `
+        INSERT INTO telemetries (
+          delivery_id,
+          latitude,
+          longitude
+        )
+        VALUES ($1, $2, $3)
+        RETURNING
+          id,
+          delivery_id AS "deliveryId",
+          latitude,
+          longitude,
+          created_at AS "createdAt"
+        `,
+        [rideId, lat, lng]
+      );
+
       return res.json({
-
         success: true,
-
-        message:
-          'Coordinates buffered successfully.',
-
-        data:
-          result.rows[0]
-
+        message: 'Coordinates buffered successfully.',
+        data: result.rows[0]
       });
-
     } catch (error) {
-
       console.error(
         'FAGA telemetry update error:',
-        error
+        error.message
       );
 
       return res.status(400).json({
-        error:
-          'Failed to stream location metrics to data buffers.'
+        error: 'Failed to stream location metrics to data buffers.'
       });
     }
   }
 );
+
 
 
 // ==================================================
@@ -7551,7 +6188,6 @@ app.post('/api/rides/:id/payment/initialize', async (req, res) => {
     if (!ride) return res.status(404).json({ success: false, message: 'Ride not found.' });
     if (ride.status !== 'COMPLETED') return res.status(409).json({ success: false, message: 'You can pay after the ride is completed.' });
     if (!ride.driver_id) return res.status(409).json({ success: false, message: 'This ride has no assigned driver to receive settlement.' });
-    if (!ride.driver_id) return res.status(409).json({ success: false, message: 'A driver must be assigned before settling this ride.' });
     if (!['CARD', 'BANK_TRANSFER'].includes(ride.payment_method)) return res.status(409).json({ success: false, message: 'This ride is not configured for online payment.' });
     if (ride.payment_status === 'PAID') return res.json({ success: true, alreadyPaid: true, paymentStatus: 'PAID' });
     if (ride.payment_reference) return res.status(409).json({ success: false, message: 'A payment attempt already exists for this ride. Return to the existing checkout or contact FAGA support before trying again.' });
@@ -7570,8 +6206,13 @@ app.post('/api/rides/:id/payment/initialize', async (req, res) => {
       const reserved = await client.query(`UPDATE rides SET payment_reference = $1 WHERE id = $2 AND payment_status <> 'PAID' AND payment_reference IS NULL RETURNING id`, [reference, rideId]);
       if (!reserved.rows.length) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, message: 'A payment attempt already exists for this ride.' }); }
       await client.query('COMMIT');
-    } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
-    finally { client.release(); }
+
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
     try {
       const response = await axios.post('https://api.paystack.co/transaction/initialize', {
         email: userResult.rows[0].email,
@@ -8217,6 +6858,8 @@ app.get(
 
           WHERE
             t.payment_provider = 'paystack'
+
+            AND t.type = 'DEPOSIT'
 
             AND t.payment_reference = $1
           `,
@@ -8914,24 +7557,21 @@ app.get(
         await pool.query(
           `
           SELECT
-
             id,
-
             title,
-
             description,
-
             status,
-
-            created_at
-              AS "createdAt"
-
+            category,
+            location,
+            employment_type AS "employmentType",
+            salary_min AS "salaryMin",
+            salary_max AS "salaryMax",
+            application_deadline AS "applicationDeadline",
+            created_at AS "createdAt"
           FROM jobs
-
           WHERE status = 'open'
-
-          ORDER BY
-            created_at DESC
+            AND (application_deadline IS NULL OR application_deadline >= CURRENT_TIMESTAMP)
+          ORDER BY created_at DESC
           `
         );
 
@@ -8942,10 +7582,8 @@ app.get(
 
     } catch (error) {
 
-      return res.status(500).json({
-        error:
-          error.message
-      });
+      console.error('Public job query failed:', error.message);
+      return res.status(500).json({ success: false, message: 'Unable to load job information right now.' });
     }
   }
 );
@@ -8959,16 +7597,12 @@ app.get(
   '/api/jobs/:id',
   async (req, res) => {
 
-    const jobId =
-      Number.parseInt(
-        req.params.id,
-        10
-      );
+    if (!/^[1-9]\d*$/.test(String(req.params.id || ''))) {
+      return res.status(422).json({ error: 'Invalid job ID.' });
+    }
+    const jobId = Number(req.params.id);
 
-
-    if (
-      !Number.isInteger(jobId)
-    ) {
+    if (!Number.isSafeInteger(jobId) || jobId <= 0) {
 
       return res.status(422).json({
         error:
@@ -8983,21 +7617,21 @@ app.get(
         await pool.query(
           `
           SELECT
-
             id,
-
             title,
-
             description,
-
             status,
-
-            created_at
-              AS "createdAt"
-
+            category,
+            location,
+            employment_type AS "employmentType",
+            salary_min AS "salaryMin",
+            salary_max AS "salaryMax",
+            application_deadline AS "applicationDeadline",
+            created_at AS "createdAt"
           FROM jobs
-
           WHERE id = $1
+            AND status = 'open'
+            AND (application_deadline IS NULL OR application_deadline >= CURRENT_TIMESTAMP)
           `,
           [jobId]
         );
@@ -9020,10 +7654,8 @@ app.get(
 
     } catch (error) {
 
-      return res.status(500).json({
-        error:
-          error.message
-      });
+      console.error('Public job query failed:', error.message);
+      return res.status(500).json({ success: false, message: 'Unable to load job information right now.' });
     }
   }
 );
@@ -9660,6 +8292,99 @@ app.post(
 // =========================================================
 
 // ---------------------------------------------------------
+// ADMIN: REVIEW VACANCIES SUBMITTED BY COMPANIES
+// ---------------------------------------------------------
+
+app.get(
+  '/api/admin/jobs/pending',
+  authorizeRoles('admin', 'super_admin'),
+  async (req, res) => {
+    try {
+      const result = await pool.query(`
+        SELECT
+          j.id, j.provider_id AS "providerId", j.title, j.description,
+          j.category, j.location, j.employment_type AS "employmentType",
+          j.salary_min AS "salaryMin", j.salary_max AS "salaryMax",
+          j.application_deadline AS "applicationDeadline", j.status,
+          j.created_at AS "createdAt", u.name AS "companyContactName",
+          u.email AS "companyContactEmail",
+          p.business_name AS "companyName", p.business_address AS "companyAddress",
+          p.phone AS "companyPhone"
+        FROM jobs j
+        LEFT JOIN users u ON u.id = j.provider_id
+        LEFT JOIN job_provider_profiles p ON p.user_id = j.provider_id
+        WHERE j.status = 'pending_review'
+        ORDER BY j.created_at ASC
+      `);
+      return res.json({ success: true, jobs: result.rows });
+    } catch (error) {
+      console.error('Admin pending vacancies query failed:', error);
+      return res.status(500).json({ success: false, message: 'Unable to load vacancies for review.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/jobs/:id/approve',
+  authorizeRoles('admin', 'super_admin'),
+  async (req, res) => {
+    const jobId = Number(req.params.id);
+    if (!Number.isSafeInteger(jobId) || jobId <= 0) {
+      return res.status(422).json({ success: false, message: 'Invalid vacancy ID.' });
+    }
+    try {
+      const result = await pool.query(`
+        UPDATE jobs
+        SET status = 'open', reviewed_by = $1, reviewed_at = CURRENT_TIMESTAMP,
+            rejection_reason = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2 AND status = 'pending_review'
+        RETURNING id, title, status, reviewed_at AS "reviewedAt"
+      `, [req.user.id, jobId]);
+      if (!result.rows.length) {
+        const exists = await pool.query('SELECT id, status FROM jobs WHERE id = $1', [jobId]);
+        if (!exists.rows.length) return res.status(404).json({ success: false, message: 'Vacancy not found.' });
+        return res.status(409).json({ success: false, message: `Vacancy cannot be approved from status: ${exists.rows[0].status}.` });
+      }
+      return res.json({ success: true, message: 'Vacancy approved and published.', job: result.rows[0] });
+    } catch (error) {
+      console.error('Admin vacancy approval failed:', error);
+      return res.status(500).json({ success: false, message: 'Unable to approve vacancy.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/jobs/:id/reject',
+  authorizeRoles('admin', 'super_admin'),
+  async (req, res) => {
+    const jobId = Number(req.params.id);
+    const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 2000) : '';
+    if (!Number.isSafeInteger(jobId) || jobId <= 0) {
+      return res.status(422).json({ success: false, message: 'Invalid vacancy ID.' });
+    }
+    if (!reason) return res.status(422).json({ success: false, message: 'A rejection reason is required.' });
+    try {
+      const result = await pool.query(`
+        UPDATE jobs
+        SET status = 'rejected', reviewed_by = $1, reviewed_at = CURRENT_TIMESTAMP,
+            rejection_reason = $2, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $3 AND status = 'pending_review'
+        RETURNING id, title, status, rejection_reason AS "rejectionReason"
+      `, [req.user.id, reason, jobId]);
+      if (!result.rows.length) {
+        const exists = await pool.query('SELECT id, status FROM jobs WHERE id = $1', [jobId]);
+        if (!exists.rows.length) return res.status(404).json({ success: false, message: 'Vacancy not found.' });
+        return res.status(409).json({ success: false, message: `Vacancy cannot be rejected from status: ${exists.rows[0].status}.` });
+      }
+      return res.json({ success: true, message: 'Vacancy rejected with feedback recorded.', job: result.rows[0] });
+    } catch (error) {
+      console.error('Admin vacancy rejection failed:', error);
+      return res.status(500).json({ success: false, message: 'Unable to reject vacancy.' });
+    }
+  }
+);
+
+// ---------------------------------------------------------
 // PROVIDER: CREATE JOB
 // ---------------------------------------------------------
 
@@ -9725,7 +8450,7 @@ app.post(
           $7,
           $8,
           $9,
-          'open'
+          'pending_review'
         )
         RETURNING
           id,
@@ -9757,7 +8482,7 @@ app.post(
 
       return res.status(201).json({
         success: true,
-        message: 'Job created successfully.',
+        message: 'Vacancy submitted for admin review. It will appear publicly after approval.',
         job: result.rows[0]
       });
 
@@ -9802,6 +8527,7 @@ app.get(
           j.salary_max AS "salaryMax",
           j.application_deadline AS "applicationDeadline",
           j.status,
+          j.rejection_reason AS "rejectionReason",
           j.created_at AS "createdAt",
           j.updated_at AS "updatedAt",
 
@@ -10051,10 +8777,31 @@ app.put(
       skills = '',
       experience = '',
       education = '',
-      cvUrl = '',
       phone = '',
-      location = ''
+      location = '',
+      dateOfBirth = null,
+      gender = '',
+      state = '',
+      city = '',
+      address = '',
+      certifications = ''
     } = req.body;
+    const cvUrl = '';
+    const profileTextFields = [
+      [headline, 255, 'Headline'], [bio, 10000, 'Bio'], [skills, 5000, 'Skills'],
+      [experience, 10000, 'Experience'], [education, 10000, 'Education'],
+      [phone, 50, 'Phone'], [location, 255, 'Location'], [gender, 30, 'Gender'],
+      [state, 100, 'State'], [city, 100, 'City'], [address, 2000, 'Address'],
+      [certifications, 5000, 'Certifications']
+    ];
+    for (const [value, maxLength, label] of profileTextFields) {
+      if (typeof value !== 'string' || value.length > maxLength) {
+        return res.status(422).json({ success: false, message: `${label} must be text no longer than ${maxLength} characters.` });
+      }
+    }
+    if (dateOfBirth !== null && dateOfBirth !== '' && (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateOfBirth)) || Number.isNaN(Date.parse(`${dateOfBirth}T00:00:00Z`)) || new Date(`${dateOfBirth}T00:00:00Z`) > new Date())) {
+      return res.status(422).json({ success: false, message: 'Date of birth must be a valid date that is not in the future.' });
+    }
 
     try {
 
@@ -10069,18 +8816,16 @@ app.put(
           education,
           cv_url,
           phone,
-          location
+          location,
+          date_of_birth,
+          gender,
+          state,
+          city,
+          address,
+          certifications
         )
         VALUES (
-          $1,
-          $2,
-          $3,
-          $4,
-          $5,
-          $6,
-          $7,
-          $8,
-          $9
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
         )
 
         ON CONFLICT (user_id)
@@ -10091,9 +8836,15 @@ app.put(
           skills = EXCLUDED.skills,
           experience = EXCLUDED.experience,
           education = EXCLUDED.education,
-          cv_url = EXCLUDED.cv_url,
+          cv_url = CASE WHEN EXCLUDED.cv_url = '' THEN job_applicant_profiles.cv_url ELSE EXCLUDED.cv_url END,
           phone = EXCLUDED.phone,
           location = EXCLUDED.location,
+          date_of_birth = EXCLUDED.date_of_birth,
+          gender = EXCLUDED.gender,
+          state = EXCLUDED.state,
+          city = EXCLUDED.city,
+          address = EXCLUDED.address,
+          certifications = EXCLUDED.certifications,
           updated_at = CURRENT_TIMESTAMP
 
         RETURNING
@@ -10107,6 +8858,12 @@ app.put(
           cv_url AS "cvUrl",
           phone,
           location,
+          date_of_birth AS "dateOfBirth",
+          gender,
+          state,
+          city,
+          address,
+          certifications,
           created_at AS "createdAt",
           updated_at AS "updatedAt"
         `,
@@ -10119,7 +8876,13 @@ app.put(
           education,
           cvUrl,
           phone,
-          location
+          location,
+          dateOfBirth || null,
+          gender,
+          state,
+          city,
+          address,
+          certifications
         ]
       );
 
@@ -10174,6 +8937,12 @@ app.get(
           cv_url AS "cvUrl",
           phone,
           location,
+          date_of_birth AS "dateOfBirth",
+          gender,
+          state,
+          city,
+          address,
+          certifications,
           created_at AS "createdAt",
           updated_at AS "updatedAt"
         FROM job_applicant_profiles
@@ -10212,6 +8981,139 @@ app.get(
 
 
 // ---------------------------------------------------------
+// JOB APPLICANT ACCESS: STATUS + PAYSTACK CHECKOUT + VERIFY
+// ---------------------------------------------------------
+const JOB_ACCESS_PLANS = Object.freeze({
+  quarterly: { amount: 300, months: 3 },
+  annual: { amount: 500, months: 12 }
+});
+
+app.get('/api/job-applicant/access/status', async (req, res) => {
+  if (!req.user) return res.status(401).json({ success: false, message: 'Authentication required.' });
+  try {
+    const result = await pool.query(
+      `SELECT plan, status, starts_at AS "startsAt", expires_at AS "expiresAt"
+       FROM job_applicant_access_payments
+       WHERE user_id = $1 AND status = 'PAID'
+       ORDER BY expires_at DESC NULLS LAST LIMIT 1`, [req.user.id]
+    );
+    const access = result.rows[0] || null;
+    const active = Boolean(access && access.expiresAt && new Date(access.expiresAt) > new Date());
+    return res.json({ success: true, active, access: active ? access : null });
+  } catch (error) {
+    console.error('Job access status failed:', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to retrieve job application access.' });
+  }
+});
+
+app.post('/api/job-applicant/access/payment/initialize', async (req, res) => {
+  if (!req.user) return res.status(401).json({ success: false, message: 'Authentication required.' });
+  if (!process.env.PAYSTACK_SECRET_KEY) return res.status(503).json({ success: false, message: 'Online payments are not configured.' });
+  const callbackUrl = process.env.PAYSTACK_JOB_ACCESS_CALLBACK_URL;
+  if (!callbackUrl) return res.status(503).json({ success: false, message: 'Job access payment callback URL is not configured.' });
+  try {
+    const callback = new URL(callbackUrl);
+    if (callback.protocol !== 'https:' || callback.username || callback.password) throw new Error('invalid callback');
+  } catch {
+    return res.status(503).json({ success: false, message: 'Job access callback URL must be a valid HTTPS URL.' });
+  }
+  const plan = String(req.body?.plan || '');
+  const config = JOB_ACCESS_PLANS[plan];
+  if (!config) return res.status(422).json({ success: false, message: 'Choose a valid job access plan.' });
+  let client;
+  try {
+    const userResult = await pool.query('SELECT email FROM users WHERE id = $1 AND is_active = TRUE LIMIT 1', [req.user.id]);
+    const email = String(userResult.rows[0]?.email || '').trim();
+    if (!email) return res.status(400).json({ success: false, message: 'A valid account email is required for payment.' });
+    const active = await pool.query(
+      `SELECT expires_at AS "expiresAt" FROM job_applicant_access_payments
+       WHERE user_id = $1 AND status = 'PAID' AND expires_at > CURRENT_TIMESTAMP
+       ORDER BY expires_at DESC LIMIT 1`, [req.user.id]
+    );
+    if (active.rows.length) return res.json({ success: true, alreadyPaid: true, expiresAt: active.rows[0].expiresAt });
+    const reference = `FAGA-JOBACCESS-${req.user.id}-${Date.now()}-${require('crypto').randomBytes(4).toString('hex')}`;
+    client = await pool.connect();
+    await client.query('BEGIN');
+    await client.query(
+      `INSERT INTO job_applicant_access_payments(user_id, plan, amount, currency, reference, status)
+       VALUES ($1, $2, $3, 'NGN', $4, 'PENDING')`, [req.user.id, plan, config.amount, reference]
+    );
+    await client.query('COMMIT');
+    const callback = new URL(callbackUrl);
+    callback.searchParams.set('reference', reference);
+    const requestedJobId = Number.parseInt(req.body?.jobId, 10);
+    if (Number.isSafeInteger(requestedJobId) && requestedJobId > 0) callback.searchParams.set('job', String(requestedJobId));
+    const response = await axios.post('https://api.paystack.co/transaction/initialize', {
+      email,
+      amount: Math.round(config.amount * 100),
+      currency: 'NGN',
+      reference,
+      callback_url: callback.toString(),
+      metadata: { userId: Number(req.user.id), purpose: 'job_application_access', plan }
+    }, { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, 'Content-Type': 'application/json' }, timeout: 15000 });
+    if (!response.data?.status || !response.data?.data?.authorization_url) throw new Error('Payment provider did not return a checkout URL.');
+    return res.json({ success: true, reference, authorizationUrl: response.data.data.authorization_url, accessCode: response.data.data.access_code });
+  } catch (error) {
+    if (client) { try { await client.query('ROLLBACK'); } catch {} }
+    console.error('Job access payment initialization failed:', error.response?.data || error.message);
+    return res.status(502).json({ success: false, message: 'Unable to initialize payment. Please try again.' });
+  } finally { if (client) client.release(); }
+});
+
+app.post('/api/job-applicant/access/payment/verify', async (req, res) => {
+  if (!req.user) return res.status(401).json({ success: false, message: 'Authentication required.' });
+  if (!process.env.PAYSTACK_SECRET_KEY) return res.status(503).json({ success: false, message: 'Online payments are not configured.' });
+  const reference = String(req.body?.reference || '').trim();
+  if (!reference || reference.length > 120) return res.status(422).json({ success: false, message: 'A valid payment reference is required.' });
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const paymentResult = await client.query(
+      `SELECT * FROM job_applicant_access_payments WHERE reference = $1 AND user_id = $2 FOR UPDATE`, [reference, req.user.id]
+    );
+    const payment = paymentResult.rows[0];
+    if (!payment) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, message: 'Payment reference not found for this account.' }); }
+    if (payment.status === 'PAID' && payment.expires_at && new Date(payment.expires_at) > new Date()) {
+      await client.query('COMMIT');
+      return res.json({ success: true, verified: true, active: true, expiresAt: payment.expires_at });
+    }
+    const provider = await axios.get(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+      headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }, timeout: 15000
+    });
+    const tx = provider.data?.data;
+    const expectedKobo = Math.round(Number(payment.amount) * 100);
+    if (!provider.data?.status || tx?.status !== 'success' || tx?.reference !== reference || Number(tx?.amount) !== expectedKobo || tx?.currency !== 'NGN' || String(tx?.customer?.email || '').toLowerCase() !== String(req.user.email || '').toLowerCase()) {
+      await client.query(`UPDATE job_applicant_access_payments SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'PENDING'`, [payment.id]);
+      await client.query('COMMIT');
+      return res.status(402).json({ success: false, verified: false, message: 'Payment could not be verified. No access was granted.' });
+    }
+    const previous = await client.query(
+      `SELECT MAX(expires_at) AS "expiresAt" FROM job_applicant_access_payments
+       WHERE user_id = $1 AND status = 'PAID' AND expires_at > CURRENT_TIMESTAMP`, [req.user.id]
+    );
+    const startsAt = previous.rows[0]?.expiresAt || new Date();
+    const start = new Date(startsAt);
+    const expires = new Date(start);
+    const originalDay = expires.getUTCDate();
+    expires.setUTCDate(1);
+    expires.setUTCMonth(expires.getUTCMonth() + JOB_ACCESS_PLANS[payment.plan].months);
+    const lastDay = new Date(Date.UTC(expires.getUTCFullYear(), expires.getUTCMonth() + 1, 0)).getUTCDate();
+    expires.setUTCDate(Math.min(originalDay, lastDay));
+    await client.query(
+      `UPDATE job_applicant_access_payments SET status = 'PAID', starts_at = $2, expires_at = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      [payment.id, start.toISOString(), expires.toISOString()]
+    );
+    await client.query('COMMIT');
+    return res.json({ success: true, verified: true, active: true, plan: payment.plan, expiresAt: expires.toISOString() });
+  } catch (error) {
+    if (client) { try { await client.query('ROLLBACK'); } catch {} }
+    console.error('Job access payment verification failed:', error.response?.data || error.message);
+    return res.status(502).json({ success: false, message: 'Unable to verify payment with the provider. Retry verification shortly.' });
+  } finally { if (client) client.release(); }
+});
+
+// ---------------------------------------------------------
 // APPLICANT: APPLY FOR JOB
 // ---------------------------------------------------------
 
@@ -10242,6 +9144,12 @@ app.post(
       coverLetter = '',
       proposedSalary = null
     } = req.body;
+    if (typeof coverLetter !== 'string' || coverLetter.length > 10000) {
+      return res.status(422).json({ success: false, message: 'Cover letter must be text no longer than 10,000 characters.' });
+    }
+    if (proposedSalary !== null && proposedSalary !== '' && (!Number.isFinite(Number(proposedSalary)) || Number(proposedSalary) <= 0)) {
+      return res.status(422).json({ success: false, message: 'Proposed salary must be a positive number.' });
+    }
 
     try {
 
@@ -10283,6 +9191,20 @@ app.post(
         return res.status(409).json({
           success: false,
           message: 'The application deadline has passed.'
+        });
+      }
+
+      const accessResult = await pool.query(
+        `SELECT id FROM job_applicant_access_payments
+         WHERE user_id = $1 AND status = 'PAID' AND expires_at > CURRENT_TIMESTAMP
+         ORDER BY expires_at DESC LIMIT 1`,
+        [req.user.id]
+      );
+      if (!accessResult.rows.length) {
+        return res.status(402).json({
+          success: false,
+          code: 'JOB_APPLICATION_ACCESS_REQUIRED',
+          message: 'Active job application access is required before applying.'
         });
       }
 
@@ -10902,6 +9824,1073 @@ app.patch(
 // ==================================================
 // DELIVERY LIFECYCLE
 // ==================================================
+
+function calculateFagaDeliveryPricing(pickup, destination) {
+  const toRadians = value => value * Math.PI / 180;
+  const earthRadiusKm = 6371;
+
+  const latitudeDifference = toRadians(
+    destination.latitude - pickup.latitude
+  );
+
+  const longitudeDifference = toRadians(
+    destination.longitude - pickup.longitude
+  );
+
+  const a =
+    Math.sin(latitudeDifference / 2) ** 2 +
+    Math.cos(toRadians(pickup.latitude)) *
+    Math.cos(toRadians(destination.latitude)) *
+    Math.sin(longitudeDifference / 2) ** 2;
+
+  const distanceKm =
+    earthRadiusKm *
+    2 *
+    Math.atan2(
+      Math.sqrt(a),
+      Math.sqrt(1 - a)
+    );
+
+  const baseFare = 1500;
+  const perKm = 250;
+
+  const calculatedFee = baseFare + (distanceKm * perKm);
+  const deliveryFee = Math.round(calculatedFee / 50) * 50;
+
+  return { distanceKm, deliveryFee };
+}
+app.post(
+  '/api/deliveries',
+  authorizeRoles('customer'),
+  async (req, res) => {
+
+    const {
+      pickup,
+      destination,
+      package: packageInfo,
+      recipient
+    } = req.body;
+
+
+    // ------------------------------------------
+    // VALIDATE PICKUP
+    // ------------------------------------------
+
+    if (
+      !pickup ||
+      !pickup.address ||
+      typeof pickup.latitude !== 'number' ||
+      typeof pickup.longitude !== 'number'
+    ) {
+
+      return res.status(400).json({
+        error:
+          'Valid pickup address and coordinates are required.'
+      });
+    }
+
+
+    // ------------------------------------------
+    // VALIDATE DESTINATION
+    // ------------------------------------------
+
+    if (
+      !destination ||
+      !destination.address ||
+      typeof destination.latitude !== 'number' ||
+      typeof destination.longitude !== 'number'
+    ) {
+
+      return res.status(400).json({
+        error:
+          'Valid destination address and coordinates are required.'
+      });
+    }
+
+
+    // ------------------------------------------
+    // VALIDATE RECIPIENT
+    // ------------------------------------------
+
+    if (
+      !recipient ||
+      !recipient.name ||
+      !recipient.phone
+    ) {
+
+      return res.status(400).json({
+        error:
+          'Recipient name and phone number are required.'
+      });
+    }
+
+
+    // ------------------------------------------
+    // PACKAGE INFORMATION
+    // ------------------------------------------
+
+    const packageDescription =
+      packageInfo?.description ||
+      'General package';
+
+    const packageType =
+      packageInfo?.type ||
+      'general';
+
+    const rawPackageWeight = packageInfo?.weight;
+
+    const packageWeight =
+      rawPackageWeight === undefined ||
+      rawPackageWeight === null ||
+      (
+        typeof rawPackageWeight === 'string' &&
+        rawPackageWeight.trim() === ''
+      )
+        ? 1
+        : Number(rawPackageWeight);
+
+
+    if (
+      !Number.isFinite(packageWeight) ||
+      packageWeight <= 0
+    ) {
+
+      return res.status(400).json({
+        error:
+          'Package weight must be greater than zero.'
+      });
+    }
+
+
+    // ------------------------------------------
+    // COORDINATE VALIDATION
+    // ------------------------------------------
+
+    if (
+      pickup.latitude < -90 ||
+      pickup.latitude > 90 ||
+
+      pickup.longitude < -180 ||
+      pickup.longitude > 180 ||
+
+      destination.latitude < -90 ||
+      destination.latitude > 90 ||
+
+      destination.longitude < -180 ||
+      destination.longitude > 180
+    ) {
+
+      return res.status(400).json({
+        error:
+          'Invalid geographic coordinates.'
+      });
+    }
+
+
+    // ------------------------------------------
+    const { distanceKm, deliveryFee } =
+      calculateFagaDeliveryPricing(pickup, destination);
+
+    // TRANSACTION
+    // ------------------------------------------
+
+    const client =
+      await pool.connect();
+
+    try {
+
+      await client.query(
+        'BEGIN'
+      );
+
+
+      // ----------------------------------------
+      // CREATE DELIVERY
+      // ----------------------------------------
+
+      const deliveryResult =
+        await client.query(
+          `
+          INSERT INTO deliveries (
+
+            customer_id,
+
+            status,
+
+            pickup_address,
+            pickup_latitude,
+            pickup_longitude,
+
+            dropoff_address,
+            dropoff_latitude,
+            dropoff_longitude,
+
+            package_description,
+            package_type,
+            package_weight,
+
+            recipient_name,
+            recipient_phone,
+
+            distance_km,
+            delivery_fee,
+
+            requested_at,
+            updated_at
+
+          )
+
+          VALUES (
+
+            $1,
+            'PENDING',
+
+            $2,
+            $3,
+            $4,
+
+            $5,
+            $6,
+            $7,
+
+            $8,
+            $9,
+            $10,
+
+            $11,
+            $12,
+
+            $13,
+            $14,
+
+            CURRENT_TIMESTAMP,
+            CURRENT_TIMESTAMP
+          )
+
+          RETURNING
+
+            id,
+
+            customer_id
+              AS "customerId",
+
+            status,
+
+            pickup_address
+              AS "pickupAddress",
+
+            pickup_latitude
+              AS "pickupLatitude",
+
+            pickup_longitude
+              AS "pickupLongitude",
+
+            dropoff_address
+              AS "dropoffAddress",
+
+            dropoff_latitude
+              AS "dropoffLatitude",
+
+            dropoff_longitude
+              AS "dropoffLongitude",
+
+            package_description
+              AS "packageDescription",
+
+            package_type
+              AS "packageType",
+
+            package_weight
+              AS "packageWeight",
+
+            recipient_name
+              AS "recipientName",
+
+            recipient_phone
+              AS "recipientPhone",
+
+            distance_km
+              AS "distanceKm",
+
+            delivery_fee
+              AS "deliveryFee",
+
+            requested_at
+              AS "requestedAt"
+          `,
+
+          [
+            req.user.id,
+
+            String(
+              pickup.address
+            ).trim(),
+
+            pickup.latitude,
+            pickup.longitude,
+
+            String(
+              destination.address
+            ).trim(),
+
+            destination.latitude,
+            destination.longitude,
+
+            packageDescription,
+
+            packageType,
+
+            packageWeight,
+
+            String(
+              recipient.name
+            ).trim(),
+
+            String(
+              recipient.phone
+            ).trim(),
+
+            Number(
+              distanceKm.toFixed(2)
+            ),
+
+            deliveryFee
+          ]
+        );
+
+
+      const delivery =
+        deliveryResult.rows[0];
+
+
+      // ----------------------------------------
+      // FIND AVAILABLE RIDERS
+      // ----------------------------------------
+
+      const ridersResult =
+        await client.query(
+          `
+          SELECT
+            u.id,
+            u.name,
+            u.email
+
+          FROM users u
+
+          WHERE
+            u.role = 'rider'
+
+            AND u.is_active = true
+
+            AND u.rider_available = TRUE
+
+            AND u.id <> $1
+
+            AND NOT EXISTS (
+              SELECT 1
+              FROM rides r
+              WHERE r.driver_id = u.id
+                AND r.status IN (
+                  'DRIVER_ASSIGNED',
+                  'DRIVER_ARRIVING',
+                  'DRIVER_ARRIVED',
+                  'IN_PROGRESS'
+                )
+            )
+
+            AND NOT EXISTS (
+              SELECT 1
+              FROM deliveries d
+              WHERE d.rider_id = u.id
+                AND d.status IN (
+                  'ASSIGNED',
+                  'PICKED_UP',
+                  'IN_TRANSIT'
+                )
+            )
+
+          ORDER BY
+            u.id ASC
+
+          LIMIT 10
+          `,
+          [req.user.id]
+        );
+
+
+      // ----------------------------------------
+      // CREATE RIDER OFFERS
+      // ----------------------------------------
+
+      for (
+        const rider
+        of ridersResult.rows
+      ) {
+
+        await client.query(
+          `
+          INSERT INTO delivery_matches (
+            delivery_id,
+            rider_id,
+            status
+          )
+
+          VALUES (
+            $1,
+            $2,
+            'OFFERED'
+          )
+
+          ON CONFLICT (
+            delivery_id,
+            rider_id
+          )
+
+          DO NOTHING
+          `,
+          [
+            delivery.id,
+            rider.id
+          ]
+        );
+      }
+
+
+      await client.query(
+        'COMMIT'
+      );
+
+
+      return res.status(201).json({
+
+        success: true,
+
+        message:
+          ridersResult.rows.length > 0
+            ? 'Delivery request created. Searching for a dispatch rider.'
+            : 'Delivery request created. No available rider was found yet.',
+
+        delivery,
+
+        ridersContacted:
+          ridersResult.rows.length
+
+      });
+
+
+    } catch (error) {
+
+      await client.query(
+        'ROLLBACK'
+      );
+
+      console.error(
+        'FAGA delivery creation error:',
+        error
+      );
+
+      return res.status(500).json({
+
+        error:
+          'Unable to create delivery request.',
+
+        details:
+          process.env.NODE_ENV === 'production'
+            ? undefined
+            : error.message
+
+      });
+
+    } finally {
+
+      client.release();
+
+    }
+  }
+);
+
+
+// ==================================================
+
+
+// ==================================================
+// CUSTOMER: DELIVERY HISTORY
+// ==================================================
+
+app.get(
+  '/api/deliveries',
+  authorizeRoles('customer'),
+  async (req, res) => {
+    try {
+      const result = await pool.query(
+        `
+        SELECT
+          id,
+          customer_id AS "customerId",
+          rider_id AS "riderId",
+          status,
+          pickup_address AS "pickupAddress",
+          pickup_latitude AS "pickupLatitude",
+          pickup_longitude AS "pickupLongitude",
+          dropoff_address AS "dropoffAddress",
+          dropoff_latitude AS "dropoffLatitude",
+          dropoff_longitude AS "dropoffLongitude",
+          package_description AS "packageDescription",
+          package_type AS "packageType",
+          package_weight AS "packageWeight",
+          recipient_name AS "recipientName",
+          recipient_phone AS "recipientPhone",
+          distance_km AS "distanceKm",
+          delivery_fee AS "deliveryFee",
+          requested_at AS "requestedAt",
+          accepted_at AS "acceptedAt",
+          picked_up_at AS "pickedUpAt",
+          delivered_at AS "deliveredAt",
+          cancelled_at AS "cancelledAt"
+        FROM deliveries
+        WHERE customer_id = $1
+        ORDER BY created_at DESC
+        `,
+        [req.user.id]
+      );
+
+      return res.json(result.rows);
+    } catch (error) {
+      console.error('FAGA delivery history error:', error);
+
+      return res.status(500).json({
+        error: 'Unable to retrieve deliveries.'
+      });
+    }
+  }
+);
+
+
+// ==================================================
+// CUSTOMER / RIDER: GET ONE DELIVERY
+// ==================================================
+
+app.get(
+  '/api/deliveries/:id',
+  authorizeRoles('customer', 'rider'),
+  async (req, res) => {
+    const deliveryId = Number.parseInt(req.params.id, 10);
+
+    if (!Number.isInteger(deliveryId) || deliveryId <= 0) {
+      return res.status(400).json({
+        error: 'Invalid delivery ID.'
+      });
+    }
+
+    try {
+      const delivery = await getAuthorizedDelivery(
+        deliveryId,
+        req.user.id
+      );
+
+      if (!delivery) {
+        return res.status(404).json({
+          error: 'Delivery not found.'
+        });
+      }
+
+      return res.json(delivery);
+    } catch (error) {
+      console.error('FAGA delivery lookup error:', error);
+
+      return res.status(500).json({
+        error: 'Unable to retrieve delivery.'
+      });
+    }
+  }
+);
+
+
+// ==================================================
+// RIDER: VIEW DELIVERY OFFERS
+// ==================================================
+
+app.get(
+  '/api/rider/delivery-offers',
+  authorizeRoles('rider'),
+  async (req, res) => {
+    try {
+      const result = await pool.query(
+        `
+        SELECT
+          dm.id AS "matchId",
+          dm.delivery_id AS "deliveryId",
+          dm.status AS "matchStatus",
+          dm.offered_at AS "offeredAt",
+          d.pickup_address AS "pickupAddress",
+          d.dropoff_address AS "dropoffAddress",
+          d.pickup_latitude AS "pickupLatitude",
+          d.pickup_longitude AS "pickupLongitude",
+          d.dropoff_latitude AS "dropoffLatitude",
+          d.dropoff_longitude AS "dropoffLongitude",
+          d.package_description AS "packageDescription",
+          d.package_type AS "packageType",
+          d.package_weight AS "packageWeight",
+          d.distance_km AS "distanceKm",
+          d.delivery_fee AS "deliveryFee",
+          u.name AS "customerName"
+        FROM delivery_matches dm
+        INNER JOIN deliveries d ON d.id = dm.delivery_id
+        INNER JOIN users u ON u.id = d.customer_id
+        WHERE dm.rider_id = $1
+          AND dm.status = 'OFFERED'
+          AND d.status = 'PENDING'
+        ORDER BY dm.offered_at DESC
+        `,
+        [req.user.id]
+      );
+
+      return res.json(result.rows);
+    } catch (error) {
+      console.error('FAGA rider delivery offers error:', error);
+      return res.status(500).json({
+        error: 'Unable to retrieve delivery offers.'
+      });
+    }
+  }
+);
+
+
+// ==================================================
+// RIDER: ACCEPT DELIVERY
+// ==================================================
+
+app.post(
+  '/api/rider/deliveries/:id/accept',
+  authorizeRoles('rider'),
+  async (req, res) => {
+    const deliveryId = Number.parseInt(req.params.id, 10);
+
+    if (!Number.isInteger(deliveryId) || deliveryId <= 0) {
+      return res.status(400).json({
+        error: 'Invalid delivery ID.'
+      });
+    }
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      await client.query('BEGIN');
+      transactionStarted = true;
+
+      // Lock rider first to serialize all job assignments.
+      const riderResult = await client.query(
+        `
+        SELECT id, role, COALESCE(rider_available, FALSE) AS "riderAvailable"
+        FROM users
+        WHERE id = $1
+        FOR UPDATE
+        `,
+        [req.user.id]
+      );
+
+      const rider = riderResult.rows[0];
+
+      if (!rider || rider.role !== 'rider') {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(404).json({
+          error: 'Rider account not found.'
+        });
+      }
+
+      if (rider.riderAvailable !== true) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'You must be online before accepting a delivery.'
+        });
+      }
+
+      const activeRide = await client.query(
+        `
+        SELECT id FROM rides
+        WHERE driver_id = $1
+          AND status IN (
+            'DRIVER_ASSIGNED',
+            'DRIVER_ARRIVING',
+            'DRIVER_ARRIVED',
+            'IN_PROGRESS'
+          )
+        LIMIT 1
+        `,
+        [req.user.id]
+      );
+
+      if (activeRide.rows.length > 0) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'You already have an active ride.'
+        });
+      }
+
+      const activeDelivery = await client.query(
+        `
+        SELECT id FROM deliveries
+        WHERE rider_id = $1
+          AND status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+        LIMIT 1
+        `,
+        [req.user.id]
+      );
+
+      if (activeDelivery.rows.length > 0) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'You already have an active delivery.'
+        });
+      }
+
+      // Lock delivery only after locking the rider.
+      const deliveryResult = await client.query(
+        `
+        SELECT id, status
+        FROM deliveries
+        WHERE id = $1
+        FOR UPDATE
+        `,
+        [deliveryId]
+      );
+
+      if (!deliveryResult.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(404).json({
+          error: 'Delivery not found.'
+        });
+      }
+
+      if (deliveryResult.rows[0].status !== 'PENDING') {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'This delivery is no longer available.'
+        });
+      }
+
+      const matchResult = await client.query(
+        `
+        SELECT id
+        FROM delivery_matches
+        WHERE delivery_id = $1
+          AND rider_id = $2
+          AND status = 'OFFERED'
+        FOR UPDATE
+        `,
+        [deliveryId, req.user.id]
+      );
+
+      if (!matchResult.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(403).json({
+          error: 'This delivery offer is not available to you.'
+        });
+      }
+
+      const updateResult = await client.query(
+        `
+        UPDATE deliveries
+        SET rider_id = $1,
+            status = 'ASSIGNED',
+            accepted_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+          AND status = 'PENDING'
+        RETURNING *
+        `,
+        [req.user.id, deliveryId]
+      );
+
+      if (!updateResult.rows.length) {
+        throw new Error('Delivery assignment could not be completed.');
+      }
+
+      await client.query(
+        `
+        UPDATE delivery_matches
+        SET status = 'ACCEPTED',
+            responded_at = CURRENT_TIMESTAMP
+        WHERE delivery_id = $1
+          AND rider_id = $2
+        `,
+        [deliveryId, req.user.id]
+      );
+
+      await client.query(
+        `
+        UPDATE delivery_matches
+        SET status = 'EXPIRED',
+            responded_at = CURRENT_TIMESTAMP
+        WHERE delivery_id = $1
+          AND rider_id <> $2
+          AND status = 'OFFERED'
+        `,
+        [deliveryId, req.user.id]
+      );
+
+      await client.query('COMMIT');
+      transactionStarted = false;
+
+      return res.json({
+        success: true,
+        message: 'Delivery accepted successfully.',
+        delivery: updateResult.rows[0]
+      });
+
+    } catch (error) {
+      if (transactionStarted) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error('FAGA delivery acceptance error:', error);
+
+      return res.status(500).json({
+        error: 'Unable to accept delivery.'
+      });
+    } finally {
+      client.release();
+    }
+  }
+);
+
+
+// ==================================================
+// RIDER: DECLINE DELIVERY
+// ==================================================
+
+app.post(
+  '/api/rider/deliveries/:id/decline',
+  authorizeRoles('rider'),
+  async (req, res) => {
+    const deliveryId = Number.parseInt(req.params.id, 10);
+
+    if (!Number.isInteger(deliveryId) || deliveryId <= 0) {
+      return res.status(400).json({
+        error: 'Invalid delivery ID.'
+      });
+    }
+
+    try {
+      const result = await pool.query(
+        `
+        UPDATE delivery_matches
+        SET status = 'DECLINED',
+            responded_at = CURRENT_TIMESTAMP
+        WHERE delivery_id = $1
+          AND rider_id = $2
+          AND status = 'OFFERED'
+        RETURNING
+          id,
+          delivery_id AS "deliveryId",
+          status
+        `,
+        [deliveryId, req.user.id]
+      );
+
+      if (!result.rows.length) {
+        return res.status(404).json({
+          error: 'Active delivery offer not found.'
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: 'Delivery offer declined.',
+        match: result.rows[0]
+      });
+    } catch (error) {
+      console.error('FAGA delivery decline error:', error);
+      return res.status(500).json({
+        error: 'Unable to decline delivery.'
+      });
+    }
+  }
+);
+
+
+// ==================================================
+// ADMIN: ASSIGN RIDER TO DELIVERY
+// ==================================================
+
+app.patch(
+  '/api/deliveries/:id/assign-rider',
+  authorizeRoles('admin'),
+  async (req, res) => {
+    const riderId = Number.parseInt(req.body?.riderId, 10);
+    const deliveryId = Number.parseInt(req.params.id, 10);
+
+    if (
+      !Number.isInteger(riderId) || riderId <= 0 ||
+      !Number.isInteger(deliveryId) || deliveryId <= 0
+    ) {
+      return res.status(422).json({
+        error: 'Valid rider ID and delivery ID are required.'
+      });
+    }
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      await client.query('BEGIN');
+      transactionStarted = true;
+
+      // All assignment paths lock the rider before the delivery.
+      const riderResult = await client.query(
+        `
+        SELECT id, role, COALESCE(rider_available, FALSE) AS "riderAvailable"
+        FROM users
+        WHERE id = $1
+        FOR UPDATE
+        `,
+        [riderId]
+      );
+
+      const rider = riderResult.rows[0];
+
+      if (!rider || rider.role !== 'rider') {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(404).json({
+          error: 'Rider account not found.'
+        });
+      }
+
+      if (rider.riderAvailable !== true) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'The selected rider is not online.'
+        });
+      }
+
+      const activeRide = await client.query(
+        `
+        SELECT id FROM rides
+        WHERE driver_id = $1
+          AND status IN (
+            'DRIVER_ASSIGNED',
+            'DRIVER_ARRIVING',
+            'DRIVER_ARRIVED',
+            'IN_PROGRESS'
+          )
+        LIMIT 1
+        `,
+        [riderId]
+      );
+
+      const activeDelivery = await client.query(
+        `
+        SELECT id FROM deliveries
+        WHERE rider_id = $1
+          AND status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+        LIMIT 1
+        `,
+        [riderId]
+      );
+
+      if (
+        activeRide.rows.length > 0 ||
+        activeDelivery.rows.length > 0
+      ) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'The selected rider already has an active job.'
+        });
+      }
+
+      const deliveryResult = await client.query(
+        `
+        SELECT id
+        FROM deliveries
+        WHERE id = $1
+          AND status = 'PENDING'
+          AND rider_id IS NULL
+        FOR UPDATE
+        `,
+        [deliveryId]
+      );
+
+      if (!deliveryResult.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(409).json({
+          error: 'Delivery not found or is no longer available for assignment.'
+        });
+      }
+
+      const updateResult = await client.query(
+        `
+        UPDATE deliveries
+        SET rider_id = $1,
+            status = 'ASSIGNED',
+            accepted_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+          AND status = 'PENDING'
+          AND rider_id IS NULL
+        RETURNING
+          id,
+          customer_id AS "customerId",
+          rider_id AS "riderId",
+          status,
+          pickup_address AS "pickupAddress",
+          dropoff_address AS "dropoffAddress"
+        `,
+        [riderId, deliveryId]
+      );
+
+      if (!updateResult.rows.length) {
+        throw new Error('Delivery assignment could not be completed.');
+      }
+
+      await client.query(
+        `
+        UPDATE delivery_matches
+        SET status = CASE
+              WHEN rider_id = $2 THEN 'ACCEPTED'
+              ELSE 'EXPIRED'
+            END,
+            responded_at = CURRENT_TIMESTAMP
+        WHERE delivery_id = $1
+          AND status = 'OFFERED'
+        `,
+        [deliveryId, riderId]
+      );
+
+      await client.query('COMMIT');
+      transactionStarted = false;
+
+      return res.json({
+        success: true,
+        delivery: updateResult.rows[0]
+      });
+
+    } catch (error) {
+      if (transactionStarted) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error('FAGA admin delivery assignment error:', error);
+
+      return res.status(500).json({
+        error: 'Unable to assign rider to delivery.'
+      });
+    } finally {
+      client.release();
+    }
+  }
+);
 
 async function getAuthorizedDelivery(
   deliveryId,
@@ -11576,6 +11565,8 @@ app.post(
 app.post(
   '/api/deliveries/:id/cancel',
 
+  authorizeRoles('customer'),
+
   async (req, res) => {
 
     const deliveryId =
@@ -11795,6 +11786,81 @@ app.post(
 // FEATURE 3 ENDPOINTS: SECURED MARKETPLACE & RESTAURANTS
 // =========================================================
 
+
+// SELLER: Update Marketplace Pickup Location
+app.put('/api/marketplace/seller/location', authorizeRoles('seller'), async (req, res) => {
+  const { pickupAddress, latitude, longitude } = req.body || {};
+
+  const address = typeof pickupAddress === 'string'
+    ? pickupAddress.trim()
+    : '';
+
+  if (
+    !address ||
+    address.length > 1000 ||
+    latitude === undefined ||
+    latitude === null ||
+    String(latitude).trim() === '' ||
+    longitude === undefined ||
+    longitude === null ||
+    String(longitude).trim() === ''
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Pickup address, latitude, and longitude are required.'
+    });
+  }
+
+  const lat = Number(latitude);
+  const lon = Number(longitude);
+
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Valid geographic coordinates are required.'
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `UPDATE seller_profiles
+       SET business_address = $1,
+           latitude = $2,
+           longitude = $3
+       WHERE user_id = $4
+       RETURNING id, store_name, business_address, latitude, longitude`,
+      [address, lat, lon, req.user.id]
+    );
+
+    if (!result.rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'Seller profile registry missing.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Marketplace pickup location updated successfully.',
+      location: result.rows[0]
+    });
+  } catch (error) {
+    console.error('Seller pickup location update failure:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to update marketplace pickup location.'
+    });
+  }
+});
+
 // MERCHANT/RESTAURANT: Create Product
 app.post('/api/marketplace/products', authorizeRoles('seller'), async (req, res) => {
   const { name, description, price, inventoryCount, category } = req.body;
@@ -11824,68 +11890,992 @@ app.post('/api/marketplace/products', authorizeRoles('seller'), async (req, res)
 
 // CUSTOMER: Secure Checkout with Concurrency Lock
 app.post('/api/marketplace/orders', authorizeRoles('customer'), async (req, res) => {
-  const { storeId, items, deliveryAddress, paymentMethod, latitude, longitude } = req.body;
+  const {
+    storeId,
+    items,
+    deliveryAddress,
+    paymentMethod,
+    latitude,
+    longitude
+  } = req.body || {};
 
-  if (!items || !Array.isArray(items) || items.length === 0 || !deliveryAddress) {
-    return res.status(422).json({ success: false, message: 'An active cart inventory layout is required.' });
+  const storeIdValue = Number(storeId);
+  const destinationLatitude = Number(latitude);
+  const destinationLongitude = Number(longitude);
+
+  if (
+    !Number.isInteger(storeIdValue) ||
+    storeIdValue <= 0 ||
+    !Array.isArray(items) ||
+    items.length === 0 ||
+    typeof deliveryAddress !== 'string' ||
+    !deliveryAddress.trim() ||
+    deliveryAddress.trim().length > 1000
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'A valid store, cart inventory, and delivery address are required.'
+    });
+  }
+
+  if (
+    latitude === undefined ||
+    latitude === null ||
+    String(latitude).trim() === '' ||
+    longitude === undefined ||
+    longitude === null ||
+    String(longitude).trim() === '' ||
+    !Number.isFinite(destinationLatitude) ||
+    !Number.isFinite(destinationLongitude) ||
+    destinationLatitude < -90 ||
+    destinationLatitude > 90 ||
+    destinationLongitude < -180 ||
+    destinationLongitude > 180
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Valid customer delivery coordinates are required.'
+    });
+  }
+
+  for (const entry of items) {
+    if (
+      !entry ||
+      !Number.isInteger(Number(entry.productId)) ||
+      Number(entry.productId) <= 0 ||
+      !Number.isInteger(Number(entry.quantity)) ||
+      Number(entry.quantity) <= 0
+    ) {
+      return res.status(422).json({
+        success: false,
+        message: 'Every cart item must have a valid product ID and positive whole-number quantity.'
+      });
+    }
   }
 
   const client = await pool.connect();
+
   try {
     await client.query('BEGIN');
 
-    const store = await client.query('SELECT id, is_open FROM seller_profiles WHERE id = \$1 FOR SHARE', [storeId]);
+    const store = await client.query(
+      `SELECT id, is_open, business_address, latitude, longitude
+       FROM seller_profiles
+       WHERE id = $1
+       FOR SHARE`,
+      [storeIdValue]
+    );
+
     if (!store.rows.length || !store.rows[0].is_open) {
       await client.query('ROLLBACK');
-      return res.status(409).json({ success: false, message: 'This merchant is closed or unavailable.' });
+
+      return res.status(409).json({
+        success: false,
+        message: 'This merchant is closed or unavailable.'
+      });
     }
+
+    const seller = store.rows[0];
+
+    const hasPickupCoordinates =
+      seller.latitude !== null &&
+      seller.latitude !== undefined &&
+      String(seller.latitude).trim() !== '' &&
+      seller.longitude !== null &&
+      seller.longitude !== undefined &&
+      String(seller.longitude).trim() !== '';
+
+    const pickupLatitude = hasPickupCoordinates
+      ? Number(seller.latitude)
+      : NaN;
+
+    const pickupLongitude = hasPickupCoordinates
+      ? Number(seller.longitude)
+      : NaN;
+
+    if (
+      typeof seller.business_address !== 'string' ||
+      !seller.business_address.trim() ||
+      !hasPickupCoordinates ||
+      !Number.isFinite(pickupLatitude) ||
+      !Number.isFinite(pickupLongitude) ||
+      pickupLatitude < -90 ||
+      pickupLatitude > 90 ||
+      pickupLongitude < -180 ||
+      pickupLongitude > 180
+    ) {
+      await client.query('ROLLBACK');
+
+      return res.status(409).json({
+        success: false,
+        message: 'This seller has not configured a valid marketplace pickup location.'
+      });
+    }
+
+    const { distanceKm, deliveryFee } =
+      calculateFagaDeliveryPricing(
+        {
+          latitude: pickupLatitude,
+          longitude: pickupLongitude
+        },
+        {
+          latitude: destinationLatitude,
+          longitude: destinationLongitude
+        }
+      );
 
     let billTotal = 0;
     const validatedItems = [];
 
     for (const entry of items) {
+      const productId = Number(entry.productId);
+      const quantity = Number(entry.quantity);
+
       const product = await client.query(
-        'SELECT id, name, price, inventory_count, is_available FROM marketplace_products WHERE id = \$1 AND store_id = \$2 FOR UPDATE',
-        [entry.productId, storeId]
+        `SELECT id, name, price, inventory_count, is_available
+         FROM marketplace_products
+         WHERE id = $1 AND store_id = $2
+         FOR UPDATE`,
+        [productId, storeIdValue]
       );
 
-      if (!product.rows.length || !product.rows[0].is_available || product.rows[0].inventory_count < entry.quantity) {
+      if (
+        !product.rows.length ||
+        !product.rows[0].is_available ||
+        product.rows[0].inventory_count < quantity
+      ) {
         await client.query('ROLLBACK');
-        return res.status(409).json({ success: false, message: `Item validation failed: ${product.rows[0]?.name || 'Unknown Item'} is out of stock.` });
+
+        return res.status(409).json({
+          success: false,
+          message: `Item validation failed: ${product.rows[0]?.name || 'Unknown Item'} is out of stock.`
+        });
       }
 
-      billTotal += Number(product.rows[0].price) * entry.quantity;
-      validatedItems.push({ item: product.rows[0], qty: entry.quantity });
+      const lineTotal = Number(product.rows[0].price) * quantity;
+
+      if (!Number.isFinite(lineTotal) || lineTotal < 0) {
+        await client.query('ROLLBACK');
+
+        return res.status(409).json({
+          success: false,
+          message: 'A cart item has an invalid price.'
+        });
+      }
+
+      billTotal += lineTotal;
+
+      validatedItems.push({
+        item: product.rows[0],
+        qty: quantity
+      });
     }
 
+    const totalPayable = billTotal + deliveryFee;
+
     const orderResult = await client.query(
-      `INSERT INTO marketplace_orders (customer_id, store_id, total_amount, payment_method, delivery_address, delivery_latitude, delivery_longitude)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-      [req.user.id, storeId, billTotal, paymentMethod || 'CARD', deliveryAddress, latitude || null, longitude || null]
+      `INSERT INTO marketplace_orders (
+         customer_id,
+         store_id,
+         total_amount,
+         delivery_fee,
+         distance_km,
+         payment_method,
+         delivery_address,
+         delivery_latitude,
+         delivery_longitude
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING id`,
+      [
+        req.user.id,
+        storeIdValue,
+        billTotal,
+        deliveryFee,
+        distanceKm,
+        paymentMethod || 'CARD',
+        deliveryAddress.trim(),
+        destinationLatitude,
+        destinationLongitude
+      ]
     );
+
     const orderId = orderResult.rows[0].id;
 
     for (const entry of validatedItems) {
       await client.query(
-        'INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (\$1, \$2, \$3, \$4)',
-        [orderId, entry.item.id, entry.qty, entry.item.price]
+        `INSERT INTO order_items (
+           order_id,
+           product_id,
+           quantity,
+           unit_price
+         )
+         VALUES ($1, $2, $3, $4)`,
+        [
+          orderId,
+          entry.item.id,
+          entry.qty,
+          entry.item.price
+        ]
       );
+
       await client.query(
-        'UPDATE marketplace_products SET inventory_count = inventory_count - \$1 WHERE id = \$2',
+        `UPDATE marketplace_products
+         SET inventory_count = inventory_count - $1
+         WHERE id = $2`,
         [entry.qty, entry.item.id]
       );
     }
 
     await client.query('COMMIT');
-    return res.status(201).json({ success: true, message: 'Order created successfully.', orderId, total: billTotal });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Order created successfully.',
+      orderId,
+      subtotal: billTotal,
+      deliveryFee,
+      distanceKm,
+      totalPayable,
+      total: totalPayable
+    });
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
+
     console.error('Order checkout processing failure:', error.message);
-    return res.status(500).json({ success: false, message: 'Transaction could not be fulfilled.' });
+
+    return res.status(500).json({
+      success: false,
+      message: 'Transaction could not be fulfilled.'
+    });
   } finally {
     client.release();
   }
 });
+
+// CUSTOMER & SELLER: Single Order Retrieval Secure Access Control Isolation Layer
+app.get('/api/marketplace/orders/:id', async (req, res) => {
+  const orderId = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(orderId)) return res.status(422).json({ success: false, message: 'Invalid token argument shape.' });
+
+  try {
+    // Explicit Database Ownership Verification Join Structure
+    const result = await pool.query(
+      `SELECT mo.*, sp.user_id AS merchant_user_id
+       FROM marketplace_orders mo
+       INNER JOIN seller_profiles sp ON sp.id = mo.store_id
+       WHERE mo.id = $1`, [orderId]
+    );
+
+    if (!result.rows.length) return res.status(404).json({ success: false, message: 'Record entry trace missing.' });
+    const order = result.rows[0];
+
+    // Resource Protection Check: Block cross-tenant user data extraction attempts
+    const isOwner = req.user.id === order.customer_id;
+    const isTargetMerchant = req.user.id === order.merchant_user_id;
+    const isAdmin = ['admin', 'super_admin'].includes(req.user.role);
+
+    if (!isOwner && !isTargetMerchant && !isAdmin) {
+      console.warn(`[DATA-BREACH-ATTEMPT] User ${req.user.id} tried to extract Marketplace Order #${orderId}`);
+      return res.status(403).json({ success: false, message: 'Access Denied: You do not own this order transaction profile.' });
+    }
+
+    return res.json({ success: true, order });
+  } catch (error) {
+    console.error('[ORDER-FETCH-ERROR]', error.message);
+    return res.status(500).json({ success: false, message: 'Query processing execution error.' });
+  }
+});
+
+
+ // =========================================================
+ // SELLER: MARK MARKETPLACE ORDER READY FOR PICKUP
+ // =========================================================
+
+ app.patch(
+   '/api/marketplace/orders/:id/ready',
+   authorizeRoles('seller'),
+   async (req, res) => {
+     const orderId = Number.parseInt(req.params.id, 10);
+
+     if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+       return res.status(422).json({
+         success: false,
+         message: 'Invalid marketplace order ID.'
+       });
+     }
+
+     const client = await pool.connect();
+
+     try {
+       await client.query('BEGIN');
+
+       const orderResult = await client.query(
+         `
+         SELECT
+           mo.id,
+           mo.customer_id,
+           mo.status,
+           mo.payment_status,
+           mo.delivery_id,
+           mo.delivery_address,
+           mo.delivery_latitude,
+           mo.delivery_longitude,
+           mo.total_amount,
+           mo.delivery_fee,
+           mo.distance_km,
+
+           sp.user_id AS seller_user_id,
+           sp.business_address AS pickup_address,
+           sp.latitude AS pickup_latitude,
+           sp.longitude AS pickup_longitude,
+
+           u.name AS recipient_name,
+           u.phone AS recipient_phone
+
+         FROM marketplace_orders mo
+
+         INNER JOIN seller_profiles sp
+           ON sp.id = mo.store_id
+
+         INNER JOIN users u
+           ON u.id = mo.customer_id
+
+         WHERE mo.id = $1
+           AND sp.user_id = $2
+
+         FOR UPDATE OF mo, sp
+         `,
+         [orderId, req.user.id]
+       );
+
+       const order = orderResult.rows[0];
+
+       if (!order) {
+         await client.query('ROLLBACK');
+
+         return res.status(404).json({
+           success: false,
+           message: 'Marketplace order not found.'
+         });
+       }
+
+       // Repeated requests must never create another delivery.
+       if (order.delivery_id) {
+         const existingDelivery = await client.query(
+           `
+           SELECT id, status
+           FROM deliveries
+           WHERE id = $1
+           `,
+           [order.delivery_id]
+         );
+
+         if (!existingDelivery.rows.length) {
+           await client.query('ROLLBACK');
+
+           return res.status(409).json({
+             success: false,
+             message: 'The order has a delivery reference that could not be verified.'
+           });
+         }
+
+         await client.query('COMMIT');
+
+         return res.json({
+           success: true,
+           message: 'A delivery has already been created for this order.',
+           orderId,
+           delivery: existingDelivery.rows[0],
+           alreadyCreated: true
+         });
+       }
+
+       if (order.payment_status !== 'PAID') {
+         await client.query('ROLLBACK');
+
+         return res.status(409).json({
+           success: false,
+           message: 'Only successfully paid orders can be prepared for pickup.'
+         });
+       }
+
+       if (order.status !== 'ACCEPTED') {
+         await client.query('ROLLBACK');
+
+         return res.status(409).json({
+           success: false,
+           message: 'Only accepted marketplace orders can be marked ready for pickup.'
+         });
+       }
+
+       const pickupLatitude = Number(order.pickup_latitude);
+       const pickupLongitude = Number(order.pickup_longitude);
+       const dropoffLatitude = Number(order.delivery_latitude);
+       const dropoffLongitude = Number(order.delivery_longitude);
+       const deliveryFee = Number(order.delivery_fee);
+       const distanceKm = Number(order.distance_km);
+
+       if (
+         typeof order.pickup_address !== 'string' ||
+         !order.pickup_address.trim() ||
+         typeof order.delivery_address !== 'string' ||
+         !order.delivery_address.trim() ||
+         !Number.isFinite(pickupLatitude) ||
+         pickupLatitude < -90 ||
+         pickupLatitude > 90 ||
+         !Number.isFinite(pickupLongitude) ||
+         pickupLongitude < -180 ||
+         pickupLongitude > 180 ||
+         !Number.isFinite(dropoffLatitude) ||
+         dropoffLatitude < -90 ||
+         dropoffLatitude > 90 ||
+         !Number.isFinite(dropoffLongitude) ||
+         dropoffLongitude < -180 ||
+         dropoffLongitude > 180 ||
+         !Number.isFinite(deliveryFee) ||
+         deliveryFee < 0 ||
+         !Number.isFinite(distanceKm) ||
+         distanceKm < 0 ||
+         !order.recipient_name
+       ) {
+         await client.query('ROLLBACK');
+
+         return res.status(409).json({
+           success: false,
+           message: 'Required seller pickup or customer delivery information is incomplete.'
+         });
+       }
+
+       const deliveryResult = await client.query(
+         `
+         INSERT INTO deliveries (
+           customer_id,
+           status,
+
+           pickup_address,
+           pickup_latitude,
+           pickup_longitude,
+
+           dropoff_address,
+           dropoff_latitude,
+           dropoff_longitude,
+
+           package_description,
+           package_type,
+           package_weight,
+
+           recipient_name,
+           recipient_phone,
+
+           distance_km,
+           delivery_fee,
+
+           requested_at,
+           updated_at
+         )
+         VALUES (
+           $1,
+           'PENDING',
+
+           $2, $3, $4,
+
+           $5, $6, $7,
+
+           $8,
+           'MARKETPLACE',
+           1.00,
+
+           $9,
+           $10,
+
+           $11,
+           $12,
+
+           CURRENT_TIMESTAMP,
+           CURRENT_TIMESTAMP
+         )
+         RETURNING *
+         `,
+         [
+           order.customer_id,
+
+           order.pickup_address.trim(),
+           pickupLatitude,
+           pickupLongitude,
+
+           order.delivery_address.trim(),
+           dropoffLatitude,
+           dropoffLongitude,
+
+           'Marketplace order #' + orderId,
+
+           order.recipient_name,
+           order.recipient_phone,
+
+           distanceKm,
+           deliveryFee
+         ]
+       );
+
+       const delivery = deliveryResult.rows[0];
+
+       const ridersResult = await client.query(
+         `
+         SELECT
+           u.id,
+           u.name,
+           u.email
+
+         FROM users u
+
+         WHERE u.role = 'rider'
+           AND u.is_active = TRUE
+           AND u.rider_available = TRUE
+           AND u.id <> $1
+
+           AND NOT EXISTS (
+             SELECT 1
+             FROM rides r
+             WHERE r.driver_id = u.id
+               AND r.status IN (
+                 'DRIVER_ASSIGNED',
+                 'DRIVER_ARRIVING',
+                 'DRIVER_ARRIVED',
+                 'IN_PROGRESS'
+               )
+           )
+
+           AND NOT EXISTS (
+             SELECT 1
+             FROM deliveries d
+             WHERE d.rider_id = u.id
+               AND d.status IN (
+                 'ASSIGNED',
+                 'PICKED_UP',
+                 'IN_TRANSIT'
+               )
+           )
+
+         ORDER BY u.id ASC
+         LIMIT 10
+         `,
+         [order.customer_id]
+       );
+
+       for (const rider of ridersResult.rows) {
+         await client.query(
+           `
+           INSERT INTO delivery_matches (
+             delivery_id,
+             rider_id,
+             status
+           )
+           VALUES ($1, $2, 'OFFERED')
+           ON CONFLICT (delivery_id, rider_id)
+           DO NOTHING
+           `,
+           [delivery.id, rider.id]
+         );
+       }
+
+       const orderUpdate = await client.query(
+         `
+         UPDATE marketplace_orders
+         SET delivery_id = $1,
+             status = 'READY_FOR_PICKUP',
+             updated_at = CURRENT_TIMESTAMP
+
+         WHERE id = $2
+           AND delivery_id IS NULL
+           AND payment_status = 'PAID'
+           AND status = 'ACCEPTED'
+
+         RETURNING id
+         `,
+         [delivery.id, orderId]
+       );
+
+       if (!orderUpdate.rows.length) {
+         throw new Error(
+           'Marketplace order could not be linked to its delivery.'
+         );
+       }
+
+       await client.query('COMMIT');
+
+       return res.status(201).json({
+         success: true,
+         message: ridersResult.rows.length > 0
+           ? 'Order marked ready. Delivery created and rider offers sent.'
+           : 'Order marked ready. Delivery created; no available rider was found yet.',
+         orderId,
+         orderStatus: 'READY_FOR_PICKUP',
+         delivery,
+         ridersContacted: ridersResult.rows.length
+       });
+
+     } catch (error) {
+       await client.query('ROLLBACK').catch(() => {});
+
+       console.error(
+         'Marketplace seller-ready delivery error:',
+         error.message
+       );
+
+       return res.status(500).json({
+         success: false,
+         message: 'Unable to mark marketplace order ready for pickup.'
+       });
+
+     } finally {
+       client.release();
+     }
+   }
+ );
+
+app.post(
+  '/api/marketplace/orders/:id/confirm-receipt',
+  authorizeRoles('customer'),
+  async (req, res) => {
+    const orderId = Number.parseInt(req.params.id, 10);
+
+    if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'Invalid marketplace order ID.'
+      });
+    }
+
+    const client = await pool.connect();
+
+    try {
+      await client.query('BEGIN');
+
+      const orderResult = await client.query(
+        `
+        SELECT
+          id,
+          customer_id,
+          status,
+          payment_status,
+          delivery_id
+        FROM marketplace_orders
+        WHERE id = $1
+          AND customer_id = $2
+        FOR UPDATE
+        `,
+        [orderId, req.user.id]
+      );
+
+      const order = orderResult.rows[0];
+
+      if (!order) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({
+          success: false,
+          message: 'Marketplace order not found.'
+        });
+      }
+
+      // Idempotent response: never pay an already released escrow twice.
+      if (order.status === 'RECEIPT_CONFIRMED') {
+        const releasedEscrow = await client.query(
+          `
+          SELECT
+            seller_user_id,
+            seller_net_amount,
+            commission_amount,
+            release_transaction_id
+          FROM marketplace_order_escrows
+          WHERE order_id = $1
+            AND status = 'RELEASED'
+          `,
+          [orderId]
+        );
+
+        if (
+          !releasedEscrow.rows.length ||
+          !releasedEscrow.rows[0].release_transaction_id
+        ) {
+          throw new Error(
+            'Order receipt status and escrow release are inconsistent.'
+          );
+        }
+
+        await client.query('COMMIT');
+
+        return res.json({
+          success: true,
+          alreadyConfirmed: true,
+          message: 'Receipt was already confirmed and seller payout released.',
+          orderId,
+          sellerPayout: Number(
+            releasedEscrow.rows[0].seller_net_amount
+          ),
+          commission: Number(
+            releasedEscrow.rows[0].commission_amount
+          )
+        });
+      }
+
+      if (order.payment_status !== 'PAID') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Only paid orders can be confirmed.'
+        });
+      }
+
+      if (order.status !== 'READY_FOR_PICKUP') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'This order is not eligible for receipt confirmation.'
+        });
+      }
+
+      if (!order.delivery_id) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'This order has no linked delivery.'
+        });
+      }
+
+      const deliveryResult = await client.query(
+        `
+        SELECT id, status
+        FROM deliveries
+        WHERE id = $1
+          AND customer_id = $2
+        FOR UPDATE
+        `,
+        [order.delivery_id, req.user.id]
+      );
+
+      const delivery = deliveryResult.rows[0];
+
+      if (!delivery || delivery.status !== 'DELIVERED') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'The linked delivery must be completed before receipt confirmation.'
+        });
+      }
+
+      const escrowResult = await client.query(
+        `
+        SELECT
+          id,
+          seller_user_id,
+          product_subtotal,
+          commission_amount,
+          seller_net_amount,
+          delivery_fee,
+          status,
+          release_transaction_id
+        FROM marketplace_order_escrows
+        WHERE order_id = $1
+        FOR UPDATE
+        `,
+        [orderId]
+      );
+
+      const escrow = escrowResult.rows[0];
+
+      if (!escrow) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Marketplace order escrow was not found.'
+        });
+      }
+
+      if (
+        escrow.status !== 'HELD' ||
+        escrow.release_transaction_id
+      ) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Escrow is not available for release.'
+        });
+      }
+
+      const productSubtotal = Number(escrow.product_subtotal);
+      const commission = Number(escrow.commission_amount);
+      const sellerNet = Number(escrow.seller_net_amount);
+      const deliveryFee = Number(escrow.delivery_fee);
+
+      if (
+        !Number.isFinite(productSubtotal) ||
+        !Number.isFinite(commission) ||
+        !Number.isFinite(sellerNet) ||
+        !Number.isFinite(deliveryFee) ||
+        productSubtotal <= 0 ||
+        commission < 0 ||
+        sellerNet < 0 ||
+        deliveryFee < 0 ||
+        Math.round((commission + sellerNet) * 100) !==
+          Math.round(productSubtotal * 100)
+      ) {
+        throw new Error('Marketplace escrow amounts failed validation.');
+      }
+
+      if (
+        !escrow.seller_user_id ||
+        Number(escrow.seller_user_id) === Number(req.user.id)
+      ) {
+        throw new Error('Marketplace seller identity is invalid.');
+      }
+
+      const sellerWallet = await ensureFagaWallet(
+        client,
+        escrow.seller_user_id
+      );
+
+      const walletLock = await client.query(
+        `
+        SELECT id
+        FROM wallets
+        WHERE id = $1
+        FOR UPDATE
+        `,
+        [sellerWallet.id]
+      );
+
+      if (!walletLock.rows.length) {
+        throw new Error('Seller wallet could not be locked.');
+      }
+
+      await client.query(
+        `
+        UPDATE wallets
+        SET balance = balance + $1,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+        `,
+        [sellerNet, sellerWallet.id]
+      );
+
+      const payoutTransaction = await client.query(
+        `
+        INSERT INTO transactions (
+          wallet_id,
+          amount,
+          type,
+          status,
+          description
+        )
+        VALUES (
+          $1,
+          $2,
+          'MARKETPLACE_SELLER_PAYOUT',
+          'COMPLETED',
+          $3
+        )
+        RETURNING id
+        `,
+        [
+          sellerWallet.id,
+          sellerNet,
+          'Seller payout for marketplace order #' + orderId
+        ]
+      );
+
+      await client.query(
+        `
+        INSERT INTO transactions (
+          wallet_id,
+          amount,
+          type,
+          status,
+          description
+        )
+        VALUES (
+          NULL,
+          $1,
+          'MARKETPLACE_COMMISSION',
+          'COMPLETED',
+          $2
+        )
+        `,
+        [
+          commission,
+          'FAGA 10% commission for marketplace order #' + orderId
+        ]
+      );
+
+      const escrowUpdate = await client.query(
+        `
+        UPDATE marketplace_order_escrows
+        SET status = 'RELEASED',
+            release_transaction_id = $1,
+            released_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+          AND status = 'HELD'
+          AND release_transaction_id IS NULL
+        RETURNING id
+        `,
+        [payoutTransaction.rows[0].id, escrow.id]
+      );
+
+      if (!escrowUpdate.rows.length) {
+        throw new Error('Escrow release could not be confirmed.');
+      }
+
+      const orderUpdate = await client.query(
+        `
+        UPDATE marketplace_orders
+        SET status = 'RECEIPT_CONFIRMED',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1
+          AND customer_id = $2
+          AND status = 'READY_FOR_PICKUP'
+          AND payment_status = 'PAID'
+        RETURNING id
+        `,
+        [orderId, req.user.id]
+      );
+
+      if (!orderUpdate.rows.length) {
+        throw new Error('Marketplace order confirmation failed.');
+      }
+
+      await client.query('COMMIT');
+
+      return res.json({
+        success: true,
+        message: 'Receipt confirmed. Seller escrow released successfully.',
+        orderId,
+        orderStatus: 'RECEIPT_CONFIRMED',
+        escrowStatus: 'RELEASED',
+        sellerPayout: sellerNet,
+        commission,
+        deliveryFee,
+        payoutTransactionId: payoutTransaction.rows[0].id
+      });
+
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+
+      console.error(
+        'Marketplace receipt confirmation error:',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to confirm marketplace order receipt.'
+      });
+
+    } finally {
+      client.release();
+    }
+  }
+);
 
 // =========================================================
 // FEATURE 4 ENDPOINTS: ON-DEMAND SERVICES & RADIAL GEO-SEARCH
@@ -11942,7 +12932,7 @@ app.get('/api/services/search-artisans', authorizeRoles('customer'), async (req,
     );
 
     // Filters out entries falling outside the true curve circular path boundary radius
-    const searchResults = matchingArtisans.rows.filter(worker => Number(worker.distance_km) <= radiusKm);
+    const searchResults = matchingArtisans.rows.filter(w => Number(w.distance_km) <= radiusKm);
 
     return res.json({ success: true, artisans: searchResults });
   } catch (error) {
@@ -11965,7 +12955,7 @@ app.post('/api/services/bookings', authorizeRoles('customer'), async (req, res) 
 
     // Atomic transaction check to ensure worker is not double-booked
     const schedulingConflict = await client.query(
-      `SELECT id FROM artisan_bookings 
+      `SELECT id FROM artisan_bookings
        WHERE artisan_id = $1 AND booking_date = $2 AND time_slot = $3 AND status IN ('REQUESTED', 'CONFIRMED', 'IN_PROGRESS') FOR UPDATE`,
       [artisanId, bookingDate, timeSlot]
     );
@@ -12019,276 +13009,1737 @@ async function assertUserWalletRecord(client, userId) {
   return walletQuery.rows[0];
 }
 
+
+ // ---------------------------------------------------------
+ // ARTISAN BOOKING: INITIALIZE PAYSTACK PAYMENT
+ // ---------------------------------------------------------
+app.post(
+  '/api/services/bookings/:id/payment/initialize',
+  authorizeRoles('customer'),
+  async (req, res) => {
+    const bookingId = Number.parseInt(req.params.id, 10);
+
+    if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'Invalid booking ID.'
+      });
+    }
+
+    if (!process.env.PAYSTACK_SECRET_KEY) {
+      return res.status(503).json({
+        success: false,
+        message: 'Payment gateway is not configured.'
+      });
+    }
+
+    // Require an explicit frontend callback URL.
+    const callbackUrl = process.env.PAYSTACK_ARTISAN_CALLBACK_URL;
+
+    if (!callbackUrl) {
+      return res.status(503).json({
+        success: false,
+        message: 'Artisan payment callback URL is not configured.'
+      });
+    }
+
+    let client;
+    let transactionId;
+    let reference;
+
+    try {
+      const bookingResult = await pool.query(
+        `SELECT *
+         FROM artisan_bookings
+         WHERE id = $1 AND customer_id = $2`,
+        [bookingId, req.user.id]
+      );
+
+      const booking = bookingResult.rows[0];
+
+      if (!booking) {
+        return res.status(404).json({
+          success: false,
+          message: 'Booking not found for this customer.'
+        });
+      }
+
+      if (
+        booking.status === 'CANCELLED' ||
+        booking.payment_status === 'PAID' ||
+        booking.payment_status === 'ESCROW_HELD'
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: 'This booking cannot accept another payment.'
+        });
+      }
+
+      const amount = Number(booking.agreed_cost);
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Booking amount is invalid.'
+        });
+      }
+
+      const amountInKobo = Math.round(amount * 100);
+
+      if (!Number.isSafeInteger(amountInKobo) || amountInKobo <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Booking amount is outside the supported payment range.'
+        });
+      }
+
+      const userResult = await pool.query(
+        'SELECT email FROM users WHERE id = $1',
+        [req.user.id]
+      );
+
+      const email = userResult.rows[0]?.email;
+
+      if (!email) {
+        return res.status(400).json({
+          success: false,
+          message: 'A valid customer email is required.'
+        });
+      }
+
+      reference =
+        `FAGA-ARTISAN-${bookingId}-${req.user.id}-${Date.now()}`;
+
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      // Recheck and lock the booking before creating the transaction.
+      const lockedBookingResult = await client.query(
+        `SELECT *
+         FROM artisan_bookings
+         WHERE id = $1 AND customer_id = $2
+         FOR UPDATE`,
+        [bookingId, req.user.id]
+      );
+
+      const lockedBooking = lockedBookingResult.rows[0];
+
+      if (
+        !lockedBooking ||
+        lockedBooking.status === 'CANCELLED' ||
+        lockedBooking.payment_status === 'PAID' ||
+        lockedBooking.payment_status === 'ESCROW_HELD'
+      ) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Booking is no longer eligible for payment.'
+        });
+      }
+
+      const wallet = await assertUserWalletRecord(
+        client,
+        req.user.id
+      );
+
+
+      // Prevent duplicate checkout attempts for this booking.
+      // The booking row is already locked with FOR UPDATE.
+      const existingPaymentResult = await client.query(
+        `SELECT id, status, payment_reference
+         FROM transactions
+         WHERE wallet_id = $1
+           AND type = 'ARTISAN_BOOKING_PAYMENT'
+           AND description = $2
+           AND LOWER(payment_provider) = 'paystack'
+           AND status IN ('PENDING', 'COMPLETED')
+         ORDER BY id DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [
+          wallet.id,
+          `Payment for artisan booking #${bookingId}`
+        ]
+      );
+
+      const existingPayment = existingPaymentResult.rows[0];
+
+      if (existingPayment) {
+        await client.query('ROLLBACK');
+
+        return res.status(409).json({
+          success: false,
+          message:
+            existingPayment.status === 'PENDING'
+              ? 'A payment attempt already exists. Verify or reconcile the existing payment before trying again.'
+              : 'A completed payment already exists. Payment records require reconciliation.',
+          paymentReference: existingPayment.payment_reference
+        });
+      }
+
+
+
+      const transactionResult = await client.query(
+        `INSERT INTO transactions
+         (
+           wallet_id,
+           amount,
+           type,
+           status,
+           description,
+           payment_provider,
+           payment_reference
+         )
+         VALUES ($1, $2, 'ARTISAN_BOOKING_PAYMENT',
+                 'PENDING', $3, 'paystack', $4)
+         RETURNING id`,
+        [
+          wallet.id,
+          -amount,
+          `Payment for artisan booking #${bookingId}`,
+          reference
+        ]
+      );
+
+      transactionId = transactionResult.rows[0].id;
+
+      await client.query('COMMIT');
+
+      const gatewayResponse = await axios.post(
+        'https://api.paystack.co/transaction/initialize',
+        {
+          email,
+          amount: amountInKobo,
+          currency: 'NGN',
+          reference,
+          callback_url: callbackUrl,
+          metadata: {
+            billingType: 'artisan_booking',
+            bookingId,
+            userId: req.user.id,
+            transactionId
+          }
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 15000
+        }
+      );
+
+      const gatewayData = gatewayResponse.data?.data;
+
+      if (
+        !gatewayResponse.data?.status ||
+        !gatewayData?.authorization_url ||
+        gatewayData.reference !== reference
+      ) {
+        throw new Error('Paystack returned an invalid initialization response.');
+      }
+
+      return res.json({
+        success: true,
+        bookingId,
+        reference,
+        authorizationUrl: gatewayData.authorization_url,
+        accessCode: gatewayData.access_code
+      });
+    } catch (error) {
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+
+      console.error(
+        '[ARTISAN-PAYMENT-INIT]',
+        error.response?.data || error.message
+      );
+
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to initialize artisan booking payment.'
+      });
+    } finally {
+      if (client) client.release();
+    }
+  }
+);
+
 // ---------------------------------------------------------
 // MARKETPLACE: INITIALIZE ORDER PAYMENT
 // ---------------------------------------------------------
-app.post('/api/marketplace/orders/:id/payment/initialize', authorizeRoles('customer'), async (req, res) => {
-  const orderId = Number.parseInt(req.params.id, 10);
-  if (!Number.isInteger(orderId)) return res.status(422).json({ success: false, message: 'Invalid order token.' });
-  if (!process.env.PAYSTACK_SECRET_KEY) return res.status(503).json({ success: false, message: 'Online payments are not configured.' });
+// ---------------------------------------------------------
+// MARKETPLACE PAYMENT INITIALIZATION
+// ---------------------------------------------------------
 
-  try {
-    const orderResult = await pool.query('SELECT * FROM marketplace_orders WHERE id = $1 AND customer_id = $2', [orderId, req.user.id]);
-    const order = orderResult.rows[0];
+app.post(
+  '/api/marketplace/orders/:id/payment/initialize',
+  authorizeRoles('customer'),
+  async (req, res) => {
+    const orderId = Number.parseInt(req.params.id, 10);
+    const customerId = Number(req.user.id);
 
-    if (!order) return res.status(404).json({ success: false, message: 'Target order record not found.' });
-    if (order.status === 'CANCELLED') return res.status(409).json({ success: false, message: 'Cannot process payment for a cancelled invoice.' });
-    if (order.payment_status === 'PAID') return res.json({ success: true, alreadyPaid: true, paymentStatus: 'PAID' });
-
-    const userResult = await pool.query('SELECT email FROM users WHERE id = $1', [req.user.id]);
-    const reference = `FAGA-MARKET-${orderId}-${req.user.id}-${Date.now()}`;
-
-    const client = await pool.connect();
-    let transactionId;
-    try {
-      await client.query('BEGIN');
-      const wallet = await assertUserWalletRecord(client, req.user.id);
-      
-      const tx = await client.query(
-        `INSERT INTO transactions (wallet_id, amount, type, status, description, payment_provider, payment_reference)
-         VALUES ($1, $2, 'MARKETPLACE_PAYMENT', 'PENDING', $3, 'paystack', $4) RETURNING id`,
-        [wallet.id, -Number(order.total_amount), `Payment for Marketplace Order #${orderId}`, reference]
-      );
-      transactionId = tx.rows[0].id;
-
-      // Lock tracking reference onto the active target order trace block
-      await client.query(`UPDATE marketplace_orders SET payment_status = 'PENDING' WHERE id = $1`, [orderId]);
-      await client.query('COMMIT');
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw e;
-    } finally {
-      client.release();
+    if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'Invalid marketplace order ID.'
+      });
     }
 
-    const paystackPayload = {
-      email: userResult.rows[0].email,
-      amount: Math.round(Number(order.total_amount) * 100), // conversion scale mapping absolute kobo
-      reference,
-      callback_url: process.env.PAYSTACK_MARKET_CALLBACK_URL || 'http://localhost:5500/marketplace-status.html',
-      metadata: { billingType: 'marketplace_order', orderId, userId: req.user.id, transactionId }
-    };
+    if (!process.env.PAYSTACK_SECRET_KEY) {
+      return res.status(503).json({
+        success: false,
+        message: 'Payment gateway is not configured.'
+      });
+    }
 
-    const response = await axios.post('https://paystack.co', paystackPayload, {
-      headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, 'Content-Type': 'application/json' }
+    const callbackUrl = process.env.PAYSTACK_MARKET_CALLBACK_URL;
+
+    if (!callbackUrl) {
+      return res.status(503).json({
+        success: false,
+        message: 'Marketplace payment callback URL is not configured.'
+      });
+    }
+
+    try {
+      const callback = new URL(callbackUrl);
+
+      if (
+        callback.protocol !== 'https:' ||
+        callback.username ||
+        callback.password
+      ) {
+        return res.status(503).json({
+          success: false,
+          message: 'Marketplace callback URL must be a valid HTTPS URL.'
+        });
+      }
+    } catch {
+      return res.status(503).json({
+        success: false,
+        message: 'Marketplace callback URL is invalid.'
+      });
+    }
+
+    let client;
+    let transactionId;
+    let reference;
+
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      // Serialize checkout attempts for this order.
+      const orderResult = await client.query(
+        `SELECT *
+         FROM marketplace_orders
+         WHERE id = $1 AND customer_id = $2
+         FOR UPDATE`,
+        [orderId, customerId]
+      );
+
+      const order = orderResult.rows[0];
+
+      if (!order) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({
+          success: false,
+          message: 'Marketplace order was not found.'
+        });
+      }
+
+      if (order.status === 'CANCELLED') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'This order has been cancelled.'
+        });
+      }
+
+      if (order.payment_status === 'PAID') {
+        await client.query('COMMIT');
+        return res.json({
+          success: true,
+          alreadyPaid: true,
+          paymentStatus: 'PAID',
+          orderId
+        });
+      }
+
+      const productSubtotal = Number(order.total_amount);
+      const deliveryFee = Number(order.delivery_fee);
+      const amount = productSubtotal + deliveryFee;
+      const amountKobo = Math.round(amount * 100);
+
+      if (
+        !Number.isFinite(productSubtotal) ||
+        productSubtotal <= 0 ||
+        !Number.isFinite(deliveryFee) ||
+        deliveryFee < 0 ||
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        !Number.isSafeInteger(amountKobo) ||
+        Math.abs(amountKobo / 100 - amount) > 0.000001
+      ) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({
+          success: false,
+          message: 'The order has an invalid payment amount.'
+        });
+      }
+
+      const userResult = await client.query(
+        'SELECT email FROM users WHERE id = $1',
+        [customerId]
+      );
+
+      const email = String(userResult.rows[0]?.email || '').trim();
+
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          success: false,
+          message: 'A valid account email is required for payment.'
+        });
+      }
+
+      const wallet = await assertUserWalletRecord(client, customerId);
+
+      // Do not create another checkout while an earlier attempt
+      // remains unresolved. A timeout does not prove Paystack failed.
+      const existingResult = await client.query(
+        `SELECT id, status, payment_reference
+         FROM transactions
+         WHERE wallet_id = $1
+           AND type = 'MARKETPLACE_PAYMENT'
+           AND description = $2
+           AND LOWER(payment_provider) = 'paystack'
+           AND status IN ('PENDING', 'COMPLETED')
+         ORDER BY id DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [wallet.id, `Marketplace Settlement Order #${orderId}`]
+      );
+
+      const existing = existingResult.rows[0];
+
+      if (existing?.status === 'COMPLETED') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Payment records require reconciliation before another checkout can be started.'
+        });
+      }
+
+      if (existing?.status === 'PENDING') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'A payment attempt already exists for this order. Do not start another payment; the existing attempt must be verified or reconciled first.',
+          paymentReference: existing.payment_reference
+        });
+      }
+
+      reference =
+        `FAGA-MARKET-${orderId}-${customerId}-${Date.now()}-${crypto.randomUUID()}`;
+
+      const txResult = await client.query(
+        `INSERT INTO transactions
+           (wallet_id, amount, type, status, description,
+            payment_provider, payment_reference)
+         VALUES ($1, $2, 'MARKETPLACE_PAYMENT', 'PENDING',
+                 $3, 'paystack', $4)
+         RETURNING id`,
+        [
+          wallet.id,
+          -amount,
+          `Marketplace Settlement Order #${orderId}`,
+          reference
+        ]
+      );
+
+      transactionId = txResult.rows[0].id;
+
+      await client.query(
+        `UPDATE marketplace_orders
+         SET payment_status = 'PENDING',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1 AND customer_id = $2`,
+        [orderId, customerId]
+      );
+
+      await client.query('COMMIT');
+    } catch (error) {
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error(
+        '[MARKETPLACE-PAYMENT-RECORD-ERROR]',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to prepare the marketplace payment.'
+      });
+    } finally {
+      client?.release();
+    }
+
+    // Initialize Paystack only after the database transaction commits.
+    // Preserve PENDING records if the gateway outcome is uncertain.
+    try {
+      const response = await axios.post(
+        'https://api.paystack.co/transaction/initialize',
+        {
+          email,
+          amount: amountKobo,
+          currency: 'NGN',
+          reference,
+          callback_url: callbackUrl,
+          metadata: {
+            orderId,
+            transactionId: Number(transactionId),
+            userId: customerId
+          }
+        },
+        {
+          timeout: 20000,
+          headers: {
+            Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+            'Content-Type': 'application/json'
+          }
+        }
+      );
+
+      const gatewayData = response.data?.data;
+
+      if (
+        response.data?.status !== true ||
+        !gatewayData?.authorization_url ||
+        gatewayData.reference !== reference
+      ) {
+        console.error(
+          '[MARKETPLACE-PAYMENT-INIT-INVALID-RESPONSE]',
+          { orderId, transactionId, reference }
+        );
+
+        return res.status(502).json({
+          success: false,
+          message: 'Paystack did not confirm checkout initialization. Do not retry until this payment attempt has been reconciled.',
+          paymentReference: reference
+        });
+      }
+
+      return res.json({
+        success: true,
+        orderId,
+        reference,
+        authorizationUrl: gatewayData.authorization_url
+      });
+    } catch (error) {
+      console.error('[MARKETPLACE-PAYMENT-INIT-ERROR]', {
+        orderId,
+        transactionId,
+        reference,
+        status: error.response?.status,
+        message: error.message
+      });
+
+      // Intentionally retain PENDING status. The gateway may have
+      // created a checkout session even though this request failed.
+      return res.status(502).json({
+        success: false,
+        message: 'Payment initialization could not be confirmed. Do not start another payment until the existing attempt has been checked.',
+        paymentReference: reference
+      });
+    }
+  }
+);
+
+
+// ---------------------------------------------------------
+// SECURED SEVER-TO-SERVER PAYMENT VERIFICATION
+// ---------------------------------------------------------
+
+app.post('/api/marketplace/orders/payment/verify', authorizeRoles('customer'), async (req, res) => {
+  const reference = String(req.body?.reference || '').trim();
+
+  if (!reference) {
+    return res.status(422).json({
+      success: false,
+      message: 'Payment reference is required.'
     });
+  }
 
-    return res.json({ success: true, reference, authorizationUrl: response.data.data.authorization_url });
+  if (!process.env.PAYSTACK_SECRET_KEY) {
+    return res.status(503).json({
+      success: false,
+      message: 'Payment verification is unavailable.'
+    });
+  }
+
+  try {
+    // Verify the payment directly with Paystack before FAGA settlement.
+    const gatewayResponse = await axios.get(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`
+        },
+        timeout: 15000
+      }
+    );
+
+    const payment = gatewayResponse.data?.data;
+
+    if (
+      !payment ||
+      payment.status !== 'success' ||
+      payment.reference !== reference ||
+      payment.currency !== 'NGN' ||
+      !Number.isSafeInteger(payment.amount) ||
+      payment.amount <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Payment verification failed.'
+      });
+    }
+
+    const metadata = payment.metadata || {};
+    const orderId = Number(metadata.orderId);
+    const transactionId = Number(metadata.transactionId);
+    const customerId = Number(req.user.id);
+
+    if (
+      !Number.isSafeInteger(orderId) ||
+      orderId <= 0 ||
+      !Number.isSafeInteger(transactionId) ||
+      transactionId <= 0 ||
+      Number(metadata.userId) !== customerId
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Payment metadata is invalid.'
+      });
+    }
+
+    // The shared settlement function locks and validates the original
+    // transaction and order, checks the full payable amount, and creates
+    // the marketplace escrow record in the same database transaction.
+    const settlement = await fagaSettlePaystackPayment(payment);
+
+    if (
+      settlement === 'ALREADY_SETTLED' ||
+      settlement === 'MARKETPLACE_ALREADY_PAID'
+    ) {
+      return res.json({
+        success: true,
+        alreadyPaid: true,
+        orderId
+      });
+    }
+
+    if (settlement !== 'MARKETPLACE_PAYMENT') {
+      console.error(
+        '[MARKETPLACE-PAYMENT-VERIFY] Unexpected settlement result:',
+        settlement
+      );
+
+      return res.status(409).json({
+        success: false,
+        message: 'Marketplace payment could not be settled.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Marketplace payment verified and escrow funded.',
+      orderId
+    });
   } catch (error) {
-    console.error('Paystack marketplace configuration failure:', error.response?.data || error.message);
-    return res.status(500).json({ success: false, message: 'Unable to initialize online checkout session.' });
+    console.error(
+      '[MARKETPLACE-PAYMENT-VERIFY]',
+      error.response?.data || error.message
+    );
+
+    return res.status(502).json({
+      success: false,
+      message: 'Unable to verify and settle the marketplace payment.'
+    });
   }
 });
 
-// ---------------------------------------------------------
 // MARKETPLACE: SERVER-SIDE TRANSACTION VERIFICATION
 // ---------------------------------------------------------
-app.post('/api/marketplace/orders/payment/verify', async (req, res) => {
-  const reference = String(req.body.reference || '').trim();
-  if (!reference) return res.status(422).json({ success: false, message: 'Payment authorization reference parameter missing.' });
-  if (!process.env.PAYSTACK_SECRET_KEY) return res.status(503).json({ success: false, message: 'Online payments are unconfigured.' });
+// =========================================================================
+// PRODUCTION-GRADE PAYSTACK LEDGER MECHANICS (MARKETPLACE & ESCROW)
+// =========================================================================
 
-  const client = await pool.connect();
-  try {
-    const verificationGate = await axios.get(`https://paystack.co{encodeURIComponent(reference)}`, {
-      headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` }
+// MARKETPLACE: Secure Transaction Verification Gate
+// ARTISAN ON-DEMAND: Secure Escrow Verification Gate
+
+app.post('/api/services/bookings/payment/verify', authorizeRoles('customer'), async (req, res) => {
+  const reference = String(req.body?.reference || '').trim();
+
+  if (!reference) {
+    return res.status(422).json({
+      success: false,
+      message: 'Payment reference is required.'
     });
-    const payment = verificationGate.data?.data;
+  }
 
-    if (!payment || payment.status !== 'success') {
-      return res.status(400).json({ success: false, message: 'Transaction clearance failed at provider lookup.' });
+  if (!process.env.PAYSTACK_SECRET_KEY) {
+    return res.status(503).json({
+      success: false,
+      message: 'Payment verification is unavailable.'
+    });
+  }
+
+  let client;
+
+  try {
+    const gatewayResponse = await axios.get(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`
+        },
+        timeout: 15000
+      }
+    );
+
+    const payment = gatewayResponse.data?.data;
+
+    if (
+      !payment ||
+      payment.status !== 'success' ||
+      payment.reference !== reference ||
+      payment.currency !== 'NGN' ||
+      !Number.isSafeInteger(payment.amount) ||
+      payment.amount <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Paystack payment verification failed.'
+      });
     }
 
+    const metadata = payment.metadata || {};
+    const bookingId = Number(metadata.bookingId);
+    const transactionId = Number(metadata.transactionId);
+    const customerId = Number(req.user.id);
+
+    if (
+      !Number.isSafeInteger(bookingId) ||
+      bookingId <= 0 ||
+      !Number.isSafeInteger(transactionId) ||
+      transactionId <= 0 ||
+      Number(metadata.userId) !== customerId ||
+      metadata.billingType !== 'artisan_booking'
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Payment metadata is invalid.'
+      });
+    }
+
+    client = await pool.connect();
     await client.query('BEGIN');
-    const txResult = await client.query('SELECT * FROM transactions WHERE payment_reference = $1 FOR UPDATE', [reference]);
+
+    // Match the exact pending Paystack transaction and lock it.
+    const txResult = await client.query(
+      `SELECT t.*, w.user_id
+       FROM transactions t
+       JOIN wallets w ON w.id = t.wallet_id
+       WHERE t.id = $1
+         AND t.payment_reference = $2
+         AND LOWER(t.payment_provider) = 'paystack'
+         AND t.type = 'ARTISAN_BOOKING_PAYMENT'
+       FOR UPDATE OF t`,
+      [transactionId, reference]
+    );
+
     const tx = txResult.rows[0];
 
-    if (!tx || tx.status === 'COMPLETED') {
-      await client.query('COMMIT');
-      return res.json({ success: true, message: 'Transaction trace settled previously.' });
+    if (!tx || Number(tx.user_id) !== customerId) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        success: false,
+        message: 'Matching customer payment transaction was not found.'
+      });
     }
 
-    const orderId = payment.metadata.orderId;
-    const orderResult = await client.query('SELECT * FROM marketplace_orders WHERE id = $1 FOR UPDATE', [orderId]);
-    const order = orderResult.rows[0];
 
-    // Settle vendor balances inside the system ledger structure instantly (applying a clean 10% platform commission)
-    const platformCommissionRate = 0.10;
-    const grossTotal = Number(order.total_amount);
-    const billingCommissionFee = Math.round(grossTotal * platformCommissionRate * 100) / 100;
-    const merchantNetProfit = Math.round((grossTotal - billingCommissionFee) * 100) / 100;
+    // Ensure Paystack metadata identifies the same booking
+    // that this transaction was originally created for.
+    if (
+      tx.description !==
+      `Payment for artisan booking #${bookingId}`
+    ) {
+      await client.query('ROLLBACK');
 
-    // Resolve targeted vendor profile identification metrics
-    const vendorProfile = await client.query('SELECT id, user_id FROM seller_profiles WHERE id = $1', [order.store_id]);
-    const vendorWallet = await assertUserWalletRecord(client, vendorProfile.rows[0].user_id);
+      return res.status(409).json({
+        success: false,
+        message: 'Payment transaction and booking do not match.'
+      });
+    }
 
-    // Route updates into database logs simultaneously
-    await client.query('UPDATE wallets SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [merchantNetProfit, vendorWallet.id]);
-    await client.query("UPDATE transactions SET status = 'COMPLETED' WHERE id = $1", [tx.id]);
-    await client.query(
-      `UPDATE marketplace_orders SET payment_status = 'PAID', status = 'ACCEPTED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-      [orderId]
+
+    // The booking must belong to the authenticated customer.
+    const bookingResult = await client.query(
+      `SELECT *
+       FROM artisan_bookings
+       WHERE id = $1 AND customer_id = $2
+       FOR UPDATE`,
+      [bookingId, customerId]
     );
 
-    // Capture accounting ledger entries for audit trails
-    await client.query(
-      `INSERT INTO transactions (wallet_id, amount, type, status, description)
-       VALUES ($1, $2, 'MERCHANT_CREDIT', 'COMPLETED', $3)`,
-      [vendorWallet.id, merchantNetProfit, `Net earnings for marketplace sale tracking order reference #${orderId}`]
-    );
-
-    await client.query('COMMIT');
-    return res.json({ success: true, message: 'Merchant accounts settled successfully.', orderId });
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
-    console.error('Marketplace transaction ledger distribution crash:', error.message);
-    return res.status(502).json({ success: false, message: 'Error mapping payment logs to ledger balances.' });
-  } finally {
-    client.release();
-  }
-});
-
-// ---------------------------------------------------------
-// ON-DEMAND SERVICES: INITIALIZE ARTISAN BOOKING PAYMENT
-// ---------------------------------------------------------
-app.post('/api/services/bookings/:id/payment/initialize', authorizeRoles('customer'), async (req, res) => {
-  const bookingId = Number.parseInt(req.params.id, 10);
-  if (!Number.isInteger(bookingId)) return res.status(422).json({ success: false, message: 'Invalid booking tracking parameter.' });
-
-  try {
-    const bookingResult = await pool.query('SELECT * FROM artisan_bookings WHERE id = $1 AND customer_id = $2', [bookingId, req.user.id]);
     const booking = bookingResult.rows[0];
 
-    if (!booking) return res.status(404).json({ success: false, message: 'Artisan scheduling booking row not found.' });
-    if (booking.payment_status === 'PAID') return res.json({ success: true, alreadyPaid: true });
-
-    const userResult = await pool.query('SELECT email FROM users WHERE id = $1', [req.user.id]);
-    const reference = `FAGA-ARTISAN-${bookingId}-${req.user.id}-${Date.now()}`;
-
-    const client = await pool.connect();
-    let transactionId;
-    try {
-      await client.query('BEGIN');
-      const wallet = await assertUserWalletRecord(client, req.user.id);
-      const tx = await client.query(
-        `INSERT INTO transactions (wallet_id, amount, type, status, description, payment_provider, payment_reference)
-         VALUES ($1, $2, 'ARTISAN_BOOKING_PAYMENT', 'PENDING', $3, 'paystack', $4) RETURNING id`,
-        [wallet.id, -Number(booking.agreed_cost), `Escrow processing secure hold deposit for Artisan Booking #${bookingId}`, reference]
-      );
-      transactionId = tx.rows[0].id;
-      await client.query('COMMIT');
-    } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
-    finally { client.release(); }
-
-    const payload = {
-      email: userResult.rows[0].email,
-      amount: Math.round(Number(booking.agreed_cost) * 100),
-      reference,
-      callback_url: process.env.PAYSTACK_ARTISAN_CALLBACK_URL || 'http://localhost:5500/artisan-status.html',
-      metadata: { billingType: 'artisan_booking', bookingId, userId: req.user.id, transactionId }
-    };
-
-    const response = await axios.post('https://paystack.co', payload, {
-      headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`, 'Content-Type': 'application/json' }
-    });
-
-    return res.json({ success: true, reference, authorizationUrl: response.data.data.authorization_url });
-  } catch (error) {
-    console.error('Artisan payment initiation crash:', error.message);
-return res.status(500).json({ success: false, message: 'Unable to build financial payload gateway mapping.' });
-}
-});
-// ---------------------------------------------------------
-// ON-DEMAND SERVICES: VERIFY & HOLD IN ESCROW
-// ---------------------------------------------------------
-app.post('/api/services/bookings/payment/verify', async (req, res) => {
-const reference = String(req.body.reference || '').trim();
-if (!reference) return res.status(422).json({ success: false, message: 'Tracking authentication reference token mandatory.' });
-const client = await pool.connect();
-try {
-const confirmationLookup = await axios.get(
-    `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-    {
-        headers: {
-            Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`
-        }
-    }
-);
-const payment = confirmationLookup.data?.data;
-if (!payment || payment.status !== 'success') {
-return res.status(400).json({ success: false, message: 'Verification validation fallback triggered by Paystack.' });
-}
-await client.query('BEGIN');
-const txResult = await client.query('SELECT * FROM transactions WHERE payment_reference = $1 FOR UPDATE', [reference]);
-const tx = txResult.rows[0];
-if (!tx || tx.status === 'COMPLETED') {
-await client.query('COMMIT');
-return res.json({ success: true, message: 'Transaction mapping settled cleanly.' });
-}
-const bookingId = payment.metadata.bookingId;
-await client.query("UPDATE transactions SET status = 'COMPLETED' WHERE id = $1", [tx.id]);
-// Hold money in an ESCROW state. Do not release payment to the artisan profile until the job status is set to 'COMPLETED'.
-
-await client.query(
-    `UPDATE artisan_bookings
-     SET payment_status = 'ESCROW_HELD',
-         status = 'CONFIRMED',
-         updated_at = CURRENT_TIMESTAMP
-     WHERE id = $1`,
-    [bookingId]
-);
-
-await client.query('COMMIT');
-return res.json({ success: true, message: 'Funds secured in platform escrow hold successfully.', bookingId });
-} catch (error) {
-await client.query('ROLLBACK').catch(() => {});
-console.error('Artisan validation routing failure execution block:', error.message);
-return res.status(502).json({ success: false, message: 'Escrow storage confirmation runtime exception.' });
-} finally {
-client.release();
-}
-});
-
-// CUSTOMER: Confirm Job Completion and release funds from Escrow to the Artisan
-app.post('/api/services/bookings/:id/release-funds', authorizeRoles('customer'), async (req, res) => {
-  const bookingId = Number.parseInt(req.params.id, 10);
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const bookingRes = await client.query('SELECT * FROM artisan_bookings WHERE id = \$1 AND customer_id = \$2 FOR UPDATE', [bookingId, req.user.id]);
-    const booking = bookingRes.rows[0];
-
-    if (!booking || booking.payment_status !== 'ESCROW_HELD') {
+    if (!booking) {
       await client.query('ROLLBACK');
-      return res.status(422).json({ success: false, message: 'Booking is not in a valid escrow settlement state.' });
+      return res.status(404).json({
+        success: false,
+        message: 'Booking was not found for this customer.'
+      });
     }
 
-    const platformCut = 0.15; // 15% platform management cut for services matching
-    const workerNet = Number(booking.agreed_cost) * (1 - platformCut);
+    // Idempotent retry: never settle an already completed payment twice.
+    if (tx.status === 'COMPLETED') {
+      if (booking.payment_status === 'ESCROW_HELD') {
+        await client.query('COMMIT');
+        return res.json({
+          success: true,
+          alreadyPaid: true,
+          bookingId
+        });
+      }
 
-    // Look up real user account bound underneath target artisan profile metrics layout
-    const artisanProfile = await client.query('SELECT user_id FROM artisan_profiles WHERE id = \$1', [booking.artisan_id]);
-    const artisanWallet = await assertUserWalletRecord(client, artisanProfile.rows[0].user_id);
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        success: false,
+        message: 'Payment and booking records require reconciliation.'
+      });
+    }
 
-    await client.query('UPDATE wallets SET balance = balance + \$1, updated_at = CURRENT_TIMESTAMP WHERE id = \$2', [workerNet, artisanWallet.id]);
-    await client.query(`UPDATE artisan_bookings SET payment_status = 'PAID', status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [bookingId]);
+    if (tx.status !== 'PENDING') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        success: false,
+        message: 'This transaction cannot be settled.'
+      });
+    }
+
+    const bookingAmount = Number(booking.agreed_cost);
+    const transactionAmount = Number(tx.amount);
+
+    if (
+      !Number.isFinite(bookingAmount) ||
+      bookingAmount <= 0 ||
+      !Number.isFinite(transactionAmount) ||
+      Math.round(bookingAmount * 100) !== payment.amount ||
+      Math.round(Math.abs(transactionAmount) * 100) !== payment.amount
+    ) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        message: 'Payment amount does not match the booking.'
+      });
+    }
+
+    if (
+      booking.status === 'CANCELLED' ||
+      booking.payment_status === 'PAID' ||
+      booking.payment_status === 'ESCROW_HELD'
+    ) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        success: false,
+        message: 'The booking cannot accept this payment.'
+      });
+    }
 
     await client.query(
-      `INSERT INTO transactions (wallet_id, amount, type, status, description)
-       VALUES ($1, $2, 'ARTISAN_PAYOUT', 'COMPLETED', $3)`,
-      [artisanWallet.id, workerNet, `Escrow payout released for completed field job booking entry reference #${bookingId}`]
+      `UPDATE transactions
+       SET status = 'COMPLETED'
+       WHERE id = $1 AND status = 'PENDING'`,
+      [tx.id]
+    );
+
+    await client.query(
+      `UPDATE artisan_bookings
+       SET payment_status = 'ESCROW_HELD',
+           status = 'CONFIRMED',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [bookingId]
     );
 
     await client.query('COMMIT');
-    return res.json({ success: true, message: 'Escrow balances transferred to professional wallet.' });
+
+    return res.json({
+      success: true,
+      message: 'Artisan booking payment verified and marked as held in escrow.',
+      bookingId
+    });
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
-    console.error('Escrow processing crash sequence loop execution error:', error.message);
-    return res.status(500).json({ success: false, message: 'Internal processing failure running payout distribution.' });
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error(
+      '[ARTISAN-PAYMENT-VERIFY]',
+      error.response?.data || error.message
+    );
+
+    return res.status(502).json({
+      success: false,
+      message: 'Unable to verify the artisan booking payment.'
+    });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
+
+
+// ============================================================
+// FAGA PAYSTACK WEBHOOK
+// ============================================================
+
+// Extend job applicant access without extending it twice.
+async function fagaSettleJobAccessWebhook(
+  client,
+  payment,
+  reference
+) {
+  const metadata = payment.metadata || {};
+
+  if (metadata.purpose !== 'job_application_access') {
+    return false;
+  }
+
+  const userId = Number(metadata.userId);
+  const plan = String(metadata.plan || '');
+  const planConfig = JOB_ACCESS_PLANS[plan];
+
+  if (
+    !Number.isSafeInteger(userId) ||
+    userId <= 0 ||
+    !planConfig
+  ) {
+    throw new Error('Invalid job access payment metadata.');
+  }
+
+  const accessResult = await client.query(
+    `SELECT *
+     FROM job_applicant_access_payments
+     WHERE reference = $1
+       AND user_id = $2
+     FOR UPDATE`,
+    [reference, userId]
+  );
+
+  const accessPayment = accessResult.rows[0];
+
+  if (!accessPayment) {
+    throw new Error('Job access payment record not found.');
+  }
+
+  if (
+    accessPayment.status === 'PAID'
+  ) {
+    return true;
+  }
+
+  if (accessPayment.status !== 'PENDING') {
+    throw new Error('Job access payment is not pending.');
+  }
+
+  if (
+    accessPayment.plan !== plan ||
+    Math.round(Number(accessPayment.amount) * 100) !== payment.amount
+  ) {
+    throw new Error('Job access payment amount or plan mismatch.');
+  }
+
+  if (
+    payment.currency !== 'NGN' ||
+    String(payment.customer?.email || '').toLowerCase() === ''
+  ) {
+    throw new Error('Invalid job access payment customer.');
+  }
+
+  // Serialize access extensions for this user.
+  const userResult = await client.query(
+    `SELECT id, email
+     FROM users
+     WHERE id = $1
+     FOR UPDATE`,
+    [userId]
+  );
+
+  const user = userResult.rows[0];
+
+  if (
+    !user ||
+    String(user.email || '').toLowerCase() !==
+      String(payment.customer.email).toLowerCase()
+  ) {
+    throw new Error('Job access payment customer does not match.');
+  }
+
+  const previous = await client.query(
+    `SELECT MAX(expires_at) AS "expiresAt"
+     FROM job_applicant_access_payments
+     WHERE user_id = $1
+       AND status = 'PAID'
+       AND expires_at > CURRENT_TIMESTAMP`,
+    [userId]
+  );
+
+  const startsAt = previous.rows[0]?.expiresAt || new Date();
+  const start = new Date(startsAt);
+  const expires = new Date(start);
+
+  const originalDay = expires.getUTCDate();
+
+  expires.setUTCDate(1);
+  expires.setUTCMonth(
+    expires.getUTCMonth() + planConfig.months
+  );
+
+  const lastDay = new Date(
+    Date.UTC(
+      expires.getUTCFullYear(),
+      expires.getUTCMonth() + 1,
+      0
+    )
+  ).getUTCDate();
+
+  expires.setUTCDate(Math.min(originalDay, lastDay));
+
+  await client.query(
+    `UPDATE job_applicant_access_payments
+     SET status = 'PAID',
+         starts_at = $2,
+         expires_at = $3,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = $1
+       AND status = 'PENDING'`,
+    [
+      accessPayment.id,
+      start.toISOString(),
+      expires.toISOString()
+    ]
+  );
+
+  return true;
+}
+
+
+// Process one verified successful Paystack transaction.
+async function fagaSettlePaystackPayment(payment, sharedClient = null) {
+  const ownsClient = !sharedClient;{
+  const reference = String(payment.reference || '').trim();
+
+  if (
+    !reference ||
+    payment.status !== 'success' ||
+    payment.currency !== 'NGN' ||
+    !Number.isSafeInteger(payment.amount) ||
+    payment.amount <= 0
+  ) {
+    throw new Error('Paystack transaction verification failed.');
+  }
+
+  const client = sharedClient || await pool.connect();
+
+try {
+  if (ownsClient) {
+    await client.query('BEGIN');
+  }
+
+    // First check whether this reference belongs to job access.
+    const jobAccessResult = await client.query(
+      `SELECT id
+       FROM job_applicant_access_payments
+       WHERE reference = $1
+       LIMIT 1`,
+      [reference]
+    );
+
+    if (jobAccessResult.rows.length) {
+      const settled = await fagaSettleJobAccessWebhook(
+  client,
+  payment,
+  reference
+);
+
+if (settled !== true) {
+  throw new Error('Job access payment metadata is invalid.');
+}
+
+if (ownsClient) {
+  await client.query('COMMIT');
+}
+return 'JOB_ACCESS';
+
+ }
+
+    // Find and lock the original FAGA payment transaction.
+    const transactionResult = await client.query(
+      `SELECT
+         t.*,
+         w.user_id
+       FROM transactions t
+       INNER JOIN wallets w
+         ON w.id = t.wallet_id
+       WHERE LOWER(t.payment_provider) = 'paystack'
+         AND t.payment_reference = $1
+       FOR UPDATE OF t`,
+      [reference]
+    );
+
+    const tx = transactionResult.rows[0];
+
+    if (!tx) {
+      throw new Error(
+        `No FAGA payment transaction found for reference ${reference}.`
+      );
+    }
+
+    const metadata = payment.metadata || {};
+    const metadataUserId = Number(metadata.userId);
+
+    if (
+      metadata.userId !== undefined &&
+      metadataUserId !== Number(tx.user_id)
+    ) {
+      throw new Error('Payment customer metadata mismatch.');
+    }
+
+    if (
+      metadata.transactionId !== undefined &&
+      Number(metadata.transactionId) !== Number(tx.id)
+    ) {
+      throw new Error('Payment transaction metadata mismatch.');
+    }
+
+    const expectedAmount = Math.round(
+      Math.abs(Number(tx.amount)) * 100
+    );
+
+    if (
+      !Number.isSafeInteger(expectedAmount) ||
+      expectedAmount !== payment.amount
+    ) {
+      throw new Error('Payment amount does not match FAGA ledger.');
+    }
+
+    // A completed transaction must never be settled again.
+    if (tx.status === 'COMPLETED') {
+      if (ownsClient) {
+        await client.query('COMMIT');
+      }
+      return 'ALREADY_SETTLED';
+    }
+
+    if (tx.status !== 'PENDING') {
+      throw new Error(
+        `FAGA transaction cannot be settled from status ${tx.status}.`
+      );
+    }
+
+
+    // --------------------------------------------------------
+    // 1. WALLET DEPOSIT
+    // --------------------------------------------------------
+
+    if (tx.type === 'DEPOSIT') {
+      const walletResult = await client.query(
+        `SELECT id, user_id
+         FROM wallets
+         WHERE id = $1
+         FOR UPDATE`,
+        [tx.wallet_id]
+      );
+
+      const wallet = walletResult.rows[0];
+
+      if (
+        !wallet ||
+        Number(wallet.user_id) !== Number(tx.user_id)
+      ) {
+        throw new Error('Deposit wallet ownership mismatch.');
+      }
+
+      await client.query(
+        `UPDATE wallets
+         SET balance = balance + $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [Number(tx.amount), wallet.id]
+      );
+
+      await client.query(
+        `UPDATE transactions
+         SET status = 'COMPLETED'
+         WHERE id = $1
+           AND status = 'PENDING'`,
+        [tx.id]
+      );
+
+      if (ownsClient) {
+        await client.query('COMMIT');
+      }
+      return 'WALLET_DEPOSIT';
+    }
+
+
+    // --------------------------------------------------------
+    // 2. RIDE PAYMENT
+    // --------------------------------------------------------
+
+    if (tx.type === 'RIDE_PAYMENT') {
+      const rideId = Number(metadata.rideId);
+
+      if (!Number.isSafeInteger(rideId) || rideId <= 0) {
+        throw new Error('Ride payment metadata is invalid.');
+      }
+
+      const rideResult = await client.query(
+        `SELECT *
+         FROM rides
+         WHERE id = $1
+         FOR UPDATE`,
+        [rideId]
+      );
+
+      const ride = rideResult.rows[0];
+
+      if (
+        !ride ||
+        Number(ride.customer_id) !== Number(tx.user_id) ||
+        String(ride.payment_reference || '') !== reference
+      ) {
+        throw new Error('Ride payment ownership mismatch.');
+      }
+
+      if (ride.payment_status === 'PAID') {
+        if (ownsClient) {
+          await client.query('COMMIT');
+        }
+        return 'RIDE_ALREADY_PAID';
+      }
+
+      if (
+        ride.status !== 'COMPLETED' ||
+        !ride.driver_id ||
+        !['CARD', 'BANK_TRANSFER'].includes(ride.payment_method)
+      ) {
+        throw new Error('Ride is not eligible for online settlement.');
+      }
+
+      const amounts = ridePaymentAmounts(ride.fare);
+
+      if (
+        Math.round(amounts.fare * 100) !== payment.amount
+      ) {
+        throw new Error('Ride fare does not match payment.');
+      }
+
+      const driverWallet = await ensureFagaWallet(
+        client,
+        ride.driver_id
+      );
+
+      await client.query(
+        `UPDATE wallets
+         SET balance = balance + $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [amounts.driverNet, driverWallet.id]
+      );
+
+      await client.query(
+        `INSERT INTO transactions
+         (wallet_id, amount, type, status, description,
+          payment_provider, payment_reference)
+         VALUES ($1, $2, 'RIDE_EARNING', 'COMPLETED',
+                 $3, 'paystack', $4)`,
+        [
+          driverWallet.id,
+          amounts.driverNet,
+          `Net earnings for FAGA ride #${rideId}`,
+          `${reference}-driver`
+        ]
+      );
+
+      await client.query(
+        `INSERT INTO transactions
+         (wallet_id, amount, type, status, description,
+          payment_provider, payment_reference)
+         VALUES (NULL, $1, 'RIDE_COMMISSION', 'COMPLETED',
+                 $2, 'paystack', $3)`,
+        [
+          amounts.commission,
+          `10% commission for FAGA ride #${rideId}`,
+          `${reference}-commission`
+        ]
+      );
+
+      await client.query(
+        `UPDATE transactions
+         SET status = 'COMPLETED'
+         WHERE id = $1
+           AND status = 'PENDING'`,
+        [tx.id]
+      );
+
+      await client.query(
+        `UPDATE rides
+         SET payment_status = 'PAID',
+             commission_amount = $1,
+             driver_net_amount = $2,
+             payment_completed_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3`,
+        [
+          amounts.commission,
+          amounts.driverNet,
+          rideId
+        ]
+      );
+
+      if (ownsClient) {
+        await client.query('COMMIT');
+      }
+      return 'RIDE_PAYMENT';
+    }
+
+
+    // --------------------------------------------------------
+    // 3. MARKETPLACE ORDER PAYMENT
+    // --------------------------------------------------------
+
+    if (tx.type === 'MARKETPLACE_PAYMENT') {
+      const orderId = Number(metadata.orderId);
+
+      if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+        throw new Error('Marketplace order metadata is invalid.');
+      }
+
+      const orderResult = await client.query(
+        `SELECT *
+         FROM marketplace_orders
+         WHERE id = $1
+           AND customer_id = $2
+         FOR UPDATE`,
+        [orderId, tx.user_id]
+      );
+
+      const order = orderResult.rows[0];
+
+      if (!order) {
+        throw new Error('Marketplace order ownership mismatch.');
+      }
+
+      if (order.payment_status === 'PAID') {
+        if (ownsClient) {
+          await client.query('COMMIT');
+        }
+        return 'MARKETPLACE_ALREADY_PAID';
+      }
+
+      if (order.status === 'CANCELLED') {
+        throw new Error('Cancelled order cannot be settled.');
+      }
+
+      const orderAmount = Number(order.total_amount);
+      const deliveryFee = Number(order.delivery_fee);
+      const totalPayable = orderAmount + deliveryFee;
+
+      if (
+        !Number.isFinite(orderAmount) ||
+        orderAmount <= 0 ||
+        !Number.isFinite(deliveryFee) ||
+        deliveryFee < 0 ||
+        !Number.isFinite(totalPayable) ||
+        Math.round(totalPayable * 100) !== payment.amount
+      ) {
+        throw new Error('Marketplace order amount mismatch.');
+      }
+
+      const sellerResult = await client.query(
+        `SELECT user_id
+         FROM seller_profiles
+         WHERE id = $1`,
+        [order.store_id]
+      );
+
+      const seller = sellerResult.rows[0];
+
+      if (
+        !seller ||
+        !seller.user_id ||
+        Number(seller.user_id) === Number(tx.user_id)
+      ) {
+        throw new Error('Marketplace seller could not be verified.');
+      }
+
+      const grossTotal = Math.round(orderAmount * 100) / 100;
+      const deliveryFeeAmount = Math.round(deliveryFee * 100) / 100;
+      const commission = Math.round(grossTotal * 10) / 100;
+      const merchantNet = Math.round(
+        (grossTotal - commission) * 100
+      ) / 100;
+
+      // Hold the seller's 90% in escrow until delivery confirmation.
+      // The delivery fee is recorded separately and is not deducted
+      // from the seller's share.
+      await client.query(
+        `INSERT INTO marketplace_order_escrows
+         (
+           order_id,
+           seller_user_id,
+           product_subtotal,
+           commission_amount,
+           seller_net_amount,
+           delivery_fee,
+           status
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'HELD')`,
+        [
+          orderId,
+          seller.user_id,
+          grossTotal,
+          commission,
+          merchantNet,
+          deliveryFeeAmount
+        ]
+      );
+
+      await client.query(
+        `UPDATE transactions
+         SET status = 'COMPLETED'
+         WHERE id = $1
+           AND status = 'PENDING'`,
+        [tx.id]
+      );
+
+      await client.query(
+        `UPDATE marketplace_orders
+         SET payment_status = 'PAID',
+             status = 'ACCEPTED',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
+        [orderId]
+      );
+
+      if (ownsClient) {
+        await client.query('COMMIT');
+      }
+      return 'MARKETPLACE_PAYMENT';
+    }
+
+
+    // --------------------------------------------------------
+    // 4. ARTISAN BOOKING PAYMENT - ESCROW
+    // --------------------------------------------------------
+
+    if (tx.type === 'ARTISAN_BOOKING_PAYMENT') {
+      const bookingId = Number(metadata.bookingId);
+
+      if (
+        metadata.billingType !== 'artisan_booking' ||
+        !Number.isSafeInteger(bookingId) ||
+        bookingId <= 0
+      ) {
+        throw new Error('Artisan booking metadata is invalid.');
+      }
+
+      const bookingResult = await client.query(
+        `SELECT *
+         FROM artisan_bookings
+         WHERE id = $1
+           AND customer_id = $2
+         FOR UPDATE`,
+        [bookingId, tx.user_id]
+      );
+
+      const booking = bookingResult.rows[0];
+
+      if (!booking) {
+        throw new Error('Artisan booking ownership mismatch.');
+      }
+
+      if (
+        booking.payment_status === 'ESCROW_HELD'
+      ) {
+        if (ownsClient) {
+          await client.query('COMMIT');
+        }
+        return 'ARTISAN_ALREADY_PAID';
+      }
+
+      if (
+        booking.status === 'CANCELLED' ||
+        booking.payment_status === 'PAID'
+      ) {
+        throw new Error('Artisan booking cannot accept payment.');
+      }
+
+      if (
+        Math.round(Number(booking.agreed_cost) * 100) !== payment.amount
+      ) {
+        throw new Error('Artisan booking amount mismatch.');
+      }
+
+      await client.query(
+        `UPDATE transactions
+         SET status = 'COMPLETED'
+         WHERE id = $1
+           AND status = 'PENDING'`,
+        [tx.id]
+      );
+
+      // Funds remain held in escrow.
+      // Do not credit the artisan wallet here.
+      await client.query(
+        `UPDATE artisan_bookings
+         SET payment_status = 'ESCROW_HELD',
+             status = 'CONFIRMED',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
+        [bookingId]
+      );
+
+      if (ownsClient) {
+        await client.query('COMMIT');
+      }
+      return 'ARTISAN_ESCROW';
+    }
+
+    throw new Error(
+      `Unsupported FAGA Paystack transaction type: ${tx.type}`
+    );
+
+  } catch (error) {
+    if (ownsClient) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    throw error;
+  } finally {
+    if (ownsClient) {
+      client.release();
+    }
+  }
+}
+
+
+}
+// ------------------------------------------------------------
+// PAYSTACK WEBHOOK ENDPOINT
+// ------------------------------------------------------------
+
+app.post('/api/webhooks/paystack', async (req, res) => {
+  // Never process an unsigned or modified request.
+  if (!verifyFagaPaystackSignature(req)) {
+    console.warn(
+      '[PAYSTACK-WEBHOOK] Rejected invalid signature.',
+      { ip: req.ip }
+    );
+
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid Paystack webhook signature.'
+    });
+  }
+
+  const event = req.body;
+
+  if (
+    !event ||
+    typeof event !== 'object' ||
+    typeof event.event !== 'string'
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid Paystack webhook payload.'
+    });
+  }
+
+  // Paystack uses this event to test endpoint reachability.
+  if (event.event === 'ping') {
+    return res.status(200).json({
+      success: true,
+      message: 'FAGA Paystack webhook is reachable.'
+    });
+  }
+
+  // We only settle successful charges here.
+  // Other event types are acknowledged but cannot credit accounts.
+  if (event.event !== 'charge.success') {
+    return res.status(200).json({
+      success: true,
+      message: 'Event acknowledged.',
+      ignored: true
+    });
+  }
+
+  const reference = String(
+    event.data?.reference || ''
+  ).trim();
+
+  if (!reference || reference.length > 255) {
+    return res.status(400).json({
+      success: false,
+      message: 'Payment reference is missing or invalid.'
+    });
+  }
+
+  if (!process.env.PAYSTACK_SECRET_KEY) {
+    console.error(
+      '[PAYSTACK-WEBHOOK] PAYSTACK_SECRET_KEY is not configured.'
+    );
+
+    return res.status(503).json({
+      success: false,
+      message: 'Payment verification is not configured.'
+    });
+  }
+
+  let client;
+
+  try {
+    // Independently confirm the transaction with Paystack.
+    const verificationResponse = await axios.get(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`
+        },
+        timeout: 15000
+      }
+    );
+
+    const payment = verificationResponse.data?.data;
+
+    if (
+      verificationResponse.data?.status !== true ||
+      !payment ||
+      payment.status !== 'success' ||
+      payment.reference !== reference ||
+      payment.currency !== 'NGN' ||
+      !Number.isSafeInteger(payment.amount) ||
+      payment.amount <= 0
+    ) {
+      throw new Error(
+        'Paystack server-side transaction verification failed.'
+      );
+    }
+
+    // Use the transaction ID when available. Reference is the fallback.
+    const eventIdentifier = String(
+      event.data?.id || reference
+    );
+
+    const eventKey = `${event.event}:${eventIdentifier}`;
+
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    // Claim the event. Concurrent duplicate deliveries cannot
+    // process the same event simultaneously.
+    const eventInsert = await client.query(
+      `INSERT INTO paystack_webhook_events
+       (event_key, event_type, payment_reference, processing_status)
+       VALUES ($1, $2, $3, 'PROCESSING')
+       ON CONFLICT (event_key) DO NOTHING
+       RETURNING id`,
+      [
+        eventKey,
+        event.event,
+        reference
+      ]
+    );
+
+    if (!eventInsert.rows.length) {
+      await client.query('ROLLBACK');
+
+      return res.status(200).json({
+        success: true,
+        message: 'Duplicate webhook event already received.'
+      });
+    }
+
+    // All financial settlement is performed before this event
+    // is marked processed and committed.
+    const settlementType = await fagaSettlePaystackPayment(
+  payment,
+  client
+);
+
+    await client.query(
+      `UPDATE paystack_webhook_events
+       SET processing_status = 'PROCESSED',
+           processed_at = CURRENT_TIMESTAMP,
+           last_error = NULL
+       WHERE event_key = $1`,
+      [eventKey]
+    );
+
+    await client.query('COMMIT');
+
+    console.info(
+      '[PAYSTACK-WEBHOOK] Payment settled.',
+      {
+        reference,
+        settlementType,
+        event: event.event
+      }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'Payment webhook processed successfully.',
+      reference,
+      settlementType
+    });
+
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+
+    }
+
+    console.error(
+      '[PAYSTACK-WEBHOOK] Processing failed.',
+      {
+        reference,
+        message: error.response?.data?.message || error.message
+      }
+    );
+
+    // A non-2xx response tells Paystack to retry delivery.
+    return res.status(500).json({
+      success: false,
+      message: 'Webhook processing failed. Paystack may retry this event.'
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
 
 // ==================================================
 // GLOBAL 404 HANDLER
@@ -12379,8 +14830,41 @@ const io = new Server(server, {
 // Tracks active sessions in memory.
 const ActiveTrackingSessions = new Map();
 
+// Disconnect all active Socket.IO sessions belonging to a user.
+// This revokes sessions on the current server instance.
+function disconnectAdministratorSockets(userId) {
+  const id = Number(userId);
+
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error('Invalid administrator user ID for session revocation.');
+  }
+
+  let disconnected = 0;
+
+  for (const socket of io.sockets.sockets.values()) {
+    if (Number(socket.userId) !== id) {
+      continue;
+    }
+
+    socket.emit('session_revoked', {
+      success: false,
+      message: 'Administrator access has been revoked.'
+    });
+
+    socket.disconnect(true);
+    disconnected++;
+  }
+
+  console.log(
+    `[SECURITY] Revoked ${disconnected} Socket.IO session(s) for administrator ${id}.`
+  );
+
+  return disconnected;
+}
+
 // Authenticate Socket.IO connections using the existing JWT secret.
-io.use((socket, next) => {
+
+io.use(async (socket, next) => {
   const authHeader = socket.handshake.headers.authorization || '';
   const token =
     socket.handshake.auth?.token ||
@@ -12394,26 +14878,495 @@ io.use((socket, next) => {
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    socket.userId = decoded.id;
-    socket.userRole = decoded.role;
+
+    if (!decoded.id) {
+      return next(new Error('Authentication failed: Invalid token.'));
+    }
+
+    const userResult = await pool.query(
+      `
+      SELECT
+        u.id,
+        u.role,
+        u.is_active,
+        u.must_change_password,
+        aa.id AS admin_account_id,
+        aa.admin_role AS admin_account_role,
+        aa.is_active AS admin_account_active
+      FROM users u
+      LEFT JOIN admin_accounts aa
+        ON aa.user_id = u.id
+      WHERE u.id = $1
+      LIMIT 1
+      `,
+      [decoded.id]
+    );
+
+    if (!userResult.rows.length) {
+      return next(new Error('Authentication failed: User account not found.'));
+    }
+
+    const user = userResult.rows[0];
+
+    if (user.is_active !== true) {
+      return next(new Error('Authentication failed: User account is inactive.'));
+    }
+
+    if (user.must_change_password === true || decoded.pwdChangeOnly === true) {
+      return next(
+        new Error('Authentication failed: You must change your password before using real-time services.')
+      );
+    }
+
+    const authenticatedRole =
+      String(user.role || '').toLowerCase();
+
+    if (['admin', 'super_admin'].includes(authenticatedRole)) {
+      const adminRecordValid =
+        user.admin_account_id &&
+        user.admin_account_active === true &&
+        String(user.admin_account_role || '').toLowerCase() === authenticatedRole;
+
+      if (!adminRecordValid) {
+        return next(
+          new Error('Authentication failed: Administrator account is inactive or unauthorized.')
+        );
+      }
+    }
+
+    socket.userId = Number(user.id);
+    socket.userRole = authenticatedRole;
+
     return next();
   } catch (error) {
-    return next(new Error('Authentication failed: Invalid token.'));
+    console.error('Socket.IO authentication error:', error.message);
+    return next(new Error('Authentication failed: Invalid token or server error.'));
   }
 });
 
+  // =========================================================================
+// PRODUCTION-GRADE SECURED REAL-TIME ENGINE (REPLACEMENT)
+// =========================================================================
 io.on('connection', (socket) => {
-  console.log(
-    `[REALTIME-ENGINE] Connected: ${socket.id}, User: ${socket.userId}`
-  );
+  console.log(`[SECURITY-GATE] Connected stream pipeline: ${socket.id} (UID: ${socket.userId})`);
 
-  // Tracking room access and telemetry handlers will be added
-  // after we verify the ride and delivery ownership rules.
+  // Secure Room Join: Only the booking customer, assigned rider/driver, or admins can join a room
+
+  socket.on('join_tracking', async (payload) => {
+    if (!payload || typeof payload !== 'object') {
+      return socket.emit('error', 'Missing registration criteria.');
+    }
+
+    const { trackingId, channelType } = payload;
+
+    if (
+      trackingId === undefined ||
+      trackingId === null ||
+      String(trackingId).trim() === '' ||
+      typeof channelType !== 'string'
+    ) {
+      return socket.emit('error', 'Missing registration criteria.');
+    }
+
+    const type = channelType.toUpperCase();
+    const id = Number(trackingId);
+
+    if (
+      !['RIDE', 'DELIVERY'].includes(type) ||
+      !Number.isSafeInteger(id) ||
+      id <= 0
+    ) {
+      return socket.emit('error', 'Malformed tracking request.');
+    }
+
+    try {
+      let authorized = false;
+
+      let isAdmin = false;
+
+      if (['admin', 'super_admin'].includes(socket.userRole)) {
+        const adminCheck = await pool.query(
+          `
+          SELECT 1
+          FROM users u
+          INNER JOIN admin_accounts aa
+            ON aa.user_id = u.id
+          WHERE u.id = $1
+            AND u.role = aa.admin_role
+            AND u.is_active = true
+            AND aa.is_active = true
+            AND aa.admin_role IN ('admin', 'super_admin')
+          LIMIT 1
+          `,
+          [socket.userId]
+        );
+
+        if (adminCheck.rows.length === 0) {
+          socket.emit(
+            'error',
+            'Administrator access has been revoked. Please reconnect.'
+          );
+
+          socket.disconnect(true);
+          return;
+        }
+
+        isAdmin = true;
+      }
+
+      if (type === 'RIDE') {
+        const result = await pool.query(
+          'SELECT customer_id, driver_id FROM rides WHERE id = $1 LIMIT 1',
+          [id]
+        );
+
+        if (result.rows.length) {
+          const ride = result.rows[0];
+
+          authorized =
+            isAdmin ||
+            Number(ride.customer_id) === socket.userId ||
+            Number(ride.driver_id) === socket.userId;
+        }
+      } else {
+        const result = await pool.query(
+          'SELECT customer_id, rider_id FROM deliveries WHERE id = $1 LIMIT 1',
+          [id]
+        );
+
+        if (result.rows.length) {
+          const delivery = result.rows[0];
+
+          authorized =
+            isAdmin ||
+            Number(delivery.customer_id) === socket.userId ||
+            Number(delivery.rider_id) === socket.userId;
+        }
+      }
+
+      if (!authorized) {
+        console.warn(
+          `[SECURITY-ALERT] Unauthorized room join blocked for User ${socket.userId} on ${type} #${id}`
+        );
+
+        return socket.emit(
+          'error',
+          'Access denied: You are not a party to this logistics contract.'
+        );
+      }
+
+      const targetRoom = `${type}_ROOM_${id}`;
+      await socket.join(targetRoom);
+
+      console.log(
+        `[REALTIME] Access Granted. User ${socket.userId} joined: ${targetRoom}`
+      );
+    } catch (err) {
+      console.error('Tracking room authorization error:', err.message);
+
+      socket.emit('error', 'Internal streaming gateway failure.');
+    }
+  });
+
+
+  // Secure GPS Injection Protection: Verifies driver identity before broadcasting coordinates
+  socket.on('stream_telemetry', async (payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return socket.emit('error', 'Malformed telemetry payload.');
+    }
+
+    const { trackingId, channelType, latitude, longitude } = payload;
+
+    if (
+      trackingId === undefined ||
+      trackingId === null ||
+      String(trackingId).trim() === '' ||
+      typeof channelType !== 'string' ||
+      typeof latitude === 'boolean' ||
+      typeof longitude === 'boolean' ||
+      latitude === null ||
+      longitude === null ||
+      latitude === '' ||
+      longitude === ''
+    ) {
+      return socket.emit('error', 'Malformed telemetry payload.');
+    }
+
+    const id = Number(trackingId);
+    const type = channelType.toUpperCase();
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+
+    if (
+      !Number.isSafeInteger(id) ||
+      id <= 0 ||
+      !['RIDE', 'DELIVERY'].includes(type) ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return socket.emit('error', 'Invalid tracking ID or GPS coordinates.');
+    }
+
+    try {
+      let verification;
+
+      if (type === 'RIDE') {
+        verification = await pool.query(
+          `SELECT id, status
+           FROM rides
+           WHERE id = $1 AND driver_id = $2
+           LIMIT 1`,
+          [id, socket.userId]
+        );
+      } else {
+        verification = await pool.query(
+          `SELECT id, status
+           FROM deliveries
+           WHERE id = $1 AND rider_id = $2
+           LIMIT 1`,
+          [id, socket.userId]
+        );
+      }
+
+      if (verification.rows.length === 0) {
+        return socket.emit(
+          'error',
+          'Access denied: You are not the assigned driver or rider.'
+        );
+      }
+
+      const status = String(verification.rows[0].status || '').toUpperCase();
+
+      const terminalStatuses = new Set([
+        'COMPLETED',
+        'CANCELLED',
+        'CANCELED',
+        'DELIVERED'
+      ]);
+
+      if (terminalStatuses.has(status)) {
+        return socket.emit(
+          'error',
+          'GPS updates are not allowed for a completed or cancelled job.'
+        );
+      }
+
+      if (
+        type === 'DELIVERY' &&
+        !['PICKED_UP', 'IN_TRANSIT'].includes(status)
+      ) {
+        return socket.emit(
+          'error',
+          'GPS updates are allowed only after pickup and before delivery.'
+        );
+      }
+
+      if (
+        type === 'RIDE' &&
+        ![
+          'DRIVER_ASSIGNED',
+          'DRIVER_ARRIVING',
+          'DRIVER_ARRIVED',
+          'IN_PROGRESS'
+        ].includes(status)
+      ) {
+        return socket.emit(
+          'error',
+          'GPS updates are not allowed for this ride status.'
+        );
+      }
+
+      const targetRoom = `${type}_ROOM_${id}`;
+
+      io.to(targetRoom).emit('telemetry_updated', {
+        trackingId: id,
+        latitude: lat,
+        longitude: lng,
+        timestamp: new Date()
+      });
+
+      // Preserve the existing buffered telemetry persistence strategy.
+      let session = ActiveTrackingSessions.get(targetRoom);
+
+      if (!session) {
+        session = { tick: 0 };
+        ActiveTrackingSessions.set(targetRoom, session);
+      }
+
+      session.tick++;
+
+      if (session.tick >= 15) {
+        session.tick = 0;
+
+        const targetTable = type === 'RIDE' ? 'ride_locations' : 'telemetries';
+        const targetColumn = type === 'RIDE' ? 'ride_id' : 'delivery_id';
+
+        await pool.query(
+          `INSERT INTO ${targetTable} (${targetColumn}, latitude, longitude)
+           VALUES ($1, $2, $3)`,
+          [id, lat, lng]
+        );
+      }
+    } catch (err) {
+      console.error('[REALTIME-TELEMETRY-ERROR]', err.message);
+      socket.emit('error', 'Unable to process GPS update.');
+    }
+  });
 
   socket.on('disconnect', () => {
-    console.log(`[REALTIME-ENGINE] Disconnected: ${socket.id}`);
+    console.log(`[REALTIME-ENGINE] Closed mobile/web link channel: ${socket.id}`);
   });
 });
+
+
+// =========================================================
+// ARTISAN / SERVICE PROVIDER DASHBOARD API
+// Own-profile and booking-management endpoints.
+// Only the authenticated provider can access their own records.
+// =========================================================
+const ARTISAN_DASHBOARD_ROLES = ['artisan', 'service_provider'];
+
+app.get('/api/artisan/dashboard', authorizeRoles(...ARTISAN_DASHBOARD_ROLES), async (req, res) => {
+  try {
+    const profileResult = await pool.query(
+      `SELECT id, user_id, service_type, hourly_rate, bio, is_available,
+              latitude, longitude, created_at, updated_at
+       FROM artisan_profiles WHERE user_id = $1`,
+      [req.user.id]
+    );
+    const profile = profileResult.rows[0] || null;
+    if (!profile) {
+      return res.json({
+        success: true,
+        profile: null,
+        stats: { total: 0, requested: 0, confirmed: 0, inProgress: 0, completed: 0 },
+        bookings: []
+      });
+    }
+    const bookingsResult = await pool.query(
+      `SELECT b.id, b.customer_id, b.booking_date, b.time_slot, b.status,
+              b.agreed_cost, b.payment_status, b.problem_description,
+              b.created_at, b.updated_at, u.name AS customer_name, u.phone AS customer_phone
+       FROM artisan_bookings b
+       INNER JOIN users u ON u.id = b.customer_id
+       WHERE b.artisan_id = $1
+       ORDER BY b.booking_date DESC, b.created_at DESC
+       LIMIT 200`,
+      [profile.id]
+    );
+    const bookings = bookingsResult.rows;
+    const count = status => bookings.filter(b => String(b.status).toUpperCase() === status).length;
+    return res.json({
+      success: true,
+      profile,
+      stats: {
+        total: bookings.length,
+        requested: count('REQUESTED'),
+        confirmed: count('CONFIRMED'),
+        inProgress: count('IN_PROGRESS'),
+        completed: count('COMPLETED')
+      },
+      bookings
+    });
+  } catch (error) {
+    console.error('[ARTISAN-DASHBOARD-ERROR]', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to load the service-provider dashboard.' });
+  }
+});
+
+app.put('/api/artisan/profile', authorizeRoles(...ARTISAN_DASHBOARD_ROLES), async (req, res) => {
+  const serviceType = String(req.body.serviceType || '').trim().toUpperCase();
+  const bio = String(req.body.bio || '').trim();
+  const hourlyRate = Number(req.body.hourlyRate);
+  const isAvailable = req.body.isAvailable === true || req.body.isAvailable === 'true';
+  const latitude = req.body.latitude === '' || req.body.latitude == null ? null : Number(req.body.latitude);
+  const longitude = req.body.longitude === '' || req.body.longitude == null ? null : Number(req.body.longitude);
+
+  if (!serviceType || serviceType.length > 100) {
+    return res.status(422).json({ success: false, message: 'Enter a service category (up to 100 characters).' });
+  }
+  if (!Number.isFinite(hourlyRate) || hourlyRate < 0 || hourlyRate > 100000000) {
+    return res.status(422).json({ success: false, message: 'Enter a valid non-negative service rate.' });
+  }
+  if (bio.length > 5000) {
+    return res.status(422).json({ success: false, message: 'Profile description must be 5,000 characters or fewer.' });
+  }
+  if ((latitude !== null && (!Number.isFinite(latitude) || latitude < -90 || latitude > 90)) ||
+      (longitude !== null && (!Number.isFinite(longitude) || longitude < -180 || longitude > 180))) {
+    return res.status(422).json({ success: false, message: 'Location coordinates are invalid.' });
+  }
+  if ((latitude === null) !== (longitude === null)) {
+    return res.status(422).json({ success: false, message: 'Provide both latitude and longitude, or leave both blank.' });
+  }
+
+  try {
+    const result = await pool.query(
+      `INSERT INTO artisan_profiles
+         (user_id, service_type, hourly_rate, bio, is_available, latitude, longitude)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (user_id) DO UPDATE SET
+         service_type = EXCLUDED.service_type,
+         hourly_rate = EXCLUDED.hourly_rate,
+         bio = EXCLUDED.bio,
+         is_available = EXCLUDED.is_available,
+         latitude = EXCLUDED.latitude,
+         longitude = EXCLUDED.longitude,
+         updated_at = CURRENT_TIMESTAMP
+       RETURNING id, user_id, service_type, hourly_rate, bio, is_available,
+                 latitude, longitude, created_at, updated_at`,
+      [req.user.id, serviceType, hourlyRate, bio || null, isAvailable, latitude, longitude]
+    );
+    return res.json({ success: true, profile: result.rows[0] });
+  } catch (error) {
+    console.error('[ARTISAN-PROFILE-SAVE-ERROR]', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to save your service-provider profile.' });
+  }
+});
+
+app.patch('/api/artisan/bookings/:id/status', authorizeRoles(...ARTISAN_DASHBOARD_ROLES), async (req, res) => {
+  const bookingId = Number.parseInt(req.params.id, 10);
+  const nextStatus = String(req.body.status || '').trim().toUpperCase();
+  const allowedTransitions = {
+    REQUESTED: ['CONFIRMED', 'CANCELLED'],
+    CONFIRMED: ['IN_PROGRESS', 'CANCELLED'],
+    IN_PROGRESS: ['COMPLETED']
+  };
+  if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
+    return res.status(422).json({ success: false, message: 'Invalid booking ID.' });
+  }
+  if (!['CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(nextStatus)) {
+    return res.status(422).json({ success: false, message: 'Unsupported booking status.' });
+  }
+  try {
+    const profileResult = await pool.query('SELECT id FROM artisan_profiles WHERE user_id = $1', [req.user.id]);
+    const profile = profileResult.rows[0];
+    if (!profile) return res.status(409).json({ success: false, message: 'Complete your provider profile first.' });
+
+    const currentResult = await pool.query(
+      'SELECT id, status FROM artisan_bookings WHERE id = $1 AND artisan_id = $2',
+      [bookingId, profile.id]
+    );
+    const current = currentResult.rows[0];
+    if (!current) return res.status(404).json({ success: false, message: 'Booking not found for this provider.' });
+    if (!(allowedTransitions[String(current.status).toUpperCase()] || []).includes(nextStatus)) {
+      return res.status(409).json({ success: false, message: `Cannot change booking from ${current.status} to ${nextStatus}.` });
+    }
+    const updated = await pool.query(
+      `UPDATE artisan_bookings SET status = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2 AND artisan_id = $3 RETURNING id, status, updated_at`,
+      [nextStatus, bookingId, profile.id]
+    );
+    return res.json({ success: true, booking: updated.rows[0] });
+  } catch (error) {
+    console.error('[ARTISAN-BOOKING-STATUS-ERROR]', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to update booking status.' });
+  }
+});
+
 
 async function startServer() {
   try {
@@ -12441,13 +15394,42 @@ function authorizeRoles(...allowedRoles) {
       });
     }
 
-    if (!allowedRoles.includes(req.user.role)) {
+    const role = String(req.user.role || '').toLowerCase();
+
+    const normalizedAllowedRoles = allowedRoles.map(
+      allowedRole => String(allowedRole).toLowerCase()
+    );
+
+    // Defense in depth: administrator accounts must remain active
+    // and must have a matching administrator record.
+    if (['admin', 'super_admin'].includes(role)) {
+      const validAdminRecord =
+        req.user.admin_account_active === true &&
+        String(req.user.admin_account_role || '').toLowerCase() === role;
+
+      if (!validAdminRecord) {
+        return res.status(403).json({
+          success: false,
+          message: 'Administrator account is inactive or unauthorized.'
+        });
+      }
+    }
+
+    // Super Admin inherits ordinary Admin permissions.
+    const roleAllowed =
+      normalizedAllowedRoles.includes(role) ||
+      (
+        role === 'super_admin' &&
+        normalizedAllowedRoles.includes('admin')
+      );
+
+    if (!roleAllowed) {
       return res.status(403).json({
         success: false,
         message: 'You are not authorized for this action.'
       });
     }
 
-    next();
+    return next();
   };
 }

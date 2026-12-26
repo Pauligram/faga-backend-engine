@@ -659,6 +659,9 @@ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 -- CORE INDEX STABILIZATION
 -- Keep only indexes whose tables are created before this point.
 ALTER TABLE seller_profiles
+  ADD COLUMN IF NOT EXISTS is_open BOOLEAN DEFAULT TRUE,
+  ADD COLUMN IF NOT EXISTS latitude NUMERIC(10, 8),
+  ADD COLUMN IF NOT EXISTS longitude NUMERIC(11, 8),
   ADD COLUMN IF NOT EXISTS store_type VARCHAR(50) NOT NULL DEFAULT 'MARKETPLACE';
 CREATE INDEX IF NOT EXISTS idx_seller_profiles_type
   ON seller_profiles(store_type);
@@ -953,6 +956,13 @@ const authenticateToken = async (
   next
 ) => {
 
+  // Paystack webhook uses signature verification instead of user JWT authentication.
+  if (
+    req.method === 'POST' &&
+    req.originalUrl.split('?')[0] === '/api/webhooks/paystack'
+  ) {
+    return next();
+  }
   // Public job-board GET requests do not require authentication.
   // These routes are still protected for POST/PATCH operations.
   if (

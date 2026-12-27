@@ -6,6 +6,10 @@ const bcrypt = require('bcryptjs');
 const axios = require('axios');
 const crypto = require('crypto');
 const { fagaSafeHexCompare, verifyFagaPaystackSignature } = require('./paystack-signatures');
+const {
+  createProviderPayoutRouter,
+  processProviderTransferWebhook
+} = require('./provider-payouts');
 
 const http = require('http');
 const { Server } = require('socket.io');
@@ -59,7 +63,7 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'geolocation=(self)');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, Idempotency-Key');
 
   // If a browser connects, check the whitelist. If a mobile app connects (no origin), let it in!
   if (!origin) {
@@ -515,6 +519,71 @@ const initDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS artisan_booking_escrows (
+      id BIGSERIAL PRIMARY KEY,
+      booking_id INT NOT NULL UNIQUE
+        REFERENCES artisan_bookings(id) ON DELETE RESTRICT,
+      customer_id INT NOT NULL
+        REFERENCES users(id) ON DELETE RESTRICT,
+      artisan_profile_id INT NOT NULL
+        REFERENCES artisan_profiles(id) ON DELETE RESTRICT,
+      artisan_user_id INT NOT NULL
+        REFERENCES users(id) ON DELETE RESTRICT,
+      payment_transaction_id INT NOT NULL UNIQUE
+        REFERENCES transactions(id) ON DELETE RESTRICT,
+      payment_reference VARCHAR(255) NOT NULL UNIQUE,
+      gross_amount NUMERIC(12, 2) NOT NULL CHECK (gross_amount > 0),
+      commission_rate NUMERIC(9, 8) NOT NULL
+        CHECK (commission_rate >= 0 AND commission_rate < 1),
+      commission_amount NUMERIC(12, 2) NOT NULL
+        CHECK (commission_amount >= 0),
+      artisan_net_amount NUMERIC(12, 2) NOT NULL
+        CHECK (artisan_net_amount >= 0),
+      status VARCHAR(20) NOT NULL DEFAULT 'HELD'
+        CHECK (status IN ('HELD', 'DISPUTED', 'RELEASED')),
+      dispute_reason TEXT,
+      disputed_at TIMESTAMP,
+      customer_confirmed_at TIMESTAMP,
+      release_transaction_id INT UNIQUE
+        REFERENCES transactions(id) ON DELETE RESTRICT,
+      commission_transaction_id INT UNIQUE
+        REFERENCES transactions(id) ON DELETE RESTRICT,
+      held_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      released_at TIMESTAMP,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      CHECK (
+        commission_amount + artisan_net_amount = gross_amount
+      ),
+      CHECK (
+        (
+          status = 'RELEASED'
+          AND customer_confirmed_at IS NOT NULL
+          AND release_transaction_id IS NOT NULL
+          AND commission_transaction_id IS NOT NULL
+          AND released_at IS NOT NULL
+        )
+        OR
+        (
+          status IN ('HELD', 'DISPUTED')
+          AND release_transaction_id IS NULL
+          AND commission_transaction_id IS NULL
+          AND released_at IS NULL
+        )
+      ),
+      CHECK (
+        (status = 'DISPUTED' AND disputed_at IS NOT NULL)
+        OR
+        (status <> 'DISPUTED' AND disputed_at IS NULL)
+      )
+    );
+
+    CREATE INDEX IF NOT EXISTS artisan_booking_escrows_customer_status_idx
+      ON artisan_booking_escrows(customer_id, status);
+
+    CREATE INDEX IF NOT EXISTS artisan_booking_escrows_artisan_status_idx
+      ON artisan_booking_escrows(artisan_user_id, status);
 
     CREATE TABLE IF NOT EXISTS jobs (
       id SERIAL PRIMARY KEY,
@@ -6132,6 +6201,52 @@ app.post(
 // RIDE PAYMENT: WALLET, PAYSTACK CARD/BANK TRANSFER, CASH
 // =========================================================
 const FAGA_RIDE_COMMISSION_RATE = 0.10;
+
+// Artisan commission is configurable; default remains 10%.
+const FAGA_ARTISAN_COMMISSION_RATE = (() => {
+  const configured = process.env.FAGA_ARTISAN_COMMISSION_RATE;
+  const rate = configured === undefined || configured.trim() === ''
+    ? 0.10
+    : Number(configured);
+
+  if (!Number.isFinite(rate) || rate < 0 || rate >= 1) {
+    throw new Error(
+      'FAGA_ARTISAN_COMMISSION_RATE must be a number greater than or equal to 0 and less than 1.'
+    );
+  }
+
+  if (Math.abs(rate * 100000000 - Math.round(rate * 100000000)) > 0.00001) {
+    throw new Error(
+      'FAGA_ARTISAN_COMMISSION_RATE supports up to 8 decimal places.'
+    );
+  }
+
+  return rate;
+})();
+
+function artisanBookingPaymentAmounts(grossValue, commissionRate = FAGA_ARTISAN_COMMISSION_RATE) {
+  const grossCents = Math.round(Number(grossValue) * 100);
+
+  if (!Number.isSafeInteger(grossCents) || grossCents <= 0) {
+    throw new Error('Artisan booking gross amount is invalid.');
+  }
+
+  if (!Number.isFinite(commissionRate) || commissionRate < 0 || commissionRate >= 1) {
+    throw new Error('Artisan commission rate is invalid.');
+  }
+
+  const commissionCents = Math.round(
+    grossCents * commissionRate
+  );
+  const artisanNetCents = grossCents - commissionCents;
+
+  return {
+    gross: grossCents / 100,
+    commission: commissionCents / 100,
+    artisanNet: artisanNetCents / 100,
+    commissionRate
+  };
+}
 
 function ridePaymentAmounts(fareValue) {
   const fare = Math.round(Number(fareValue) * 100) / 100;
@@ -13711,8 +13826,6 @@ app.post('/api/services/bookings/payment/verify', authorizeRoles('customer'), as
     });
   }
 
-  let client;
-
   try {
     const gatewayResponse = await axios.get(
       `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
@@ -13725,6 +13838,8 @@ app.post('/api/services/bookings/payment/verify', authorizeRoles('customer'), as
     );
 
     const payment = gatewayResponse.data?.data;
+    const metadata = payment?.metadata || {};
+    const bookingId = Number(metadata.bookingId);
 
     if (
       !payment ||
@@ -13740,17 +13855,12 @@ app.post('/api/services/bookings/payment/verify', authorizeRoles('customer'), as
       });
     }
 
-    const metadata = payment.metadata || {};
-    const bookingId = Number(metadata.bookingId);
-    const transactionId = Number(metadata.transactionId);
-    const customerId = Number(req.user.id);
-
     if (
       !Number.isSafeInteger(bookingId) ||
       bookingId <= 0 ||
-      !Number.isSafeInteger(transactionId) ||
-      transactionId <= 0 ||
-      Number(metadata.userId) !== customerId ||
+      !Number.isSafeInteger(Number(metadata.transactionId)) ||
+      Number(metadata.transactionId) <= 0 ||
+      Number(metadata.userId) !== Number(req.user.id) ||
       metadata.billingType !== 'artisan_booking'
     ) {
       return res.status(400).json({
@@ -13759,150 +13869,20 @@ app.post('/api/services/bookings/payment/verify', authorizeRoles('customer'), as
       });
     }
 
-    client = await pool.connect();
-    await client.query('BEGIN');
-
-    // Match the exact pending Paystack transaction and lock it.
-    const txResult = await client.query(
-      `SELECT t.*, w.user_id
-       FROM transactions t
-       JOIN wallets w ON w.id = t.wallet_id
-       WHERE t.id = $1
-         AND t.payment_reference = $2
-         AND LOWER(t.payment_provider) = 'paystack'
-         AND t.type = 'ARTISAN_BOOKING_PAYMENT'
-       FOR UPDATE OF t`,
-      [transactionId, reference]
-    );
-
-    const tx = txResult.rows[0];
-
-    if (!tx || Number(tx.user_id) !== customerId) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({
-        success: false,
-        message: 'Matching customer payment transaction was not found.'
-      });
-    }
-
-
-    // Ensure Paystack metadata identifies the same booking
-    // that this transaction was originally created for.
-    if (
-      tx.description !==
-      `Payment for artisan booking #${bookingId}`
-    ) {
-      await client.query('ROLLBACK');
-
-      return res.status(409).json({
-        success: false,
-        message: 'Payment transaction and booking do not match.'
-      });
-    }
-
-
-    // The booking must belong to the authenticated customer.
-    const bookingResult = await client.query(
-      `SELECT *
-       FROM artisan_bookings
-       WHERE id = $1 AND customer_id = $2
-       FOR UPDATE`,
-      [bookingId, customerId]
-    );
-
-    const booking = bookingResult.rows[0];
-
-    if (!booking) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({
-        success: false,
-        message: 'Booking was not found for this customer.'
-      });
-    }
-
-    // Idempotent retry: never settle an already completed payment twice.
-    if (tx.status === 'COMPLETED') {
-      if (booking.payment_status === 'ESCROW_HELD') {
-        await client.query('COMMIT');
-        return res.json({
-          success: true,
-          alreadyPaid: true,
-          bookingId
-        });
-      }
-
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        success: false,
-        message: 'Payment and booking records require reconciliation.'
-      });
-    }
-
-    if (tx.status !== 'PENDING') {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        success: false,
-        message: 'This transaction cannot be settled.'
-      });
-    }
-
-    const bookingAmount = Number(booking.agreed_cost);
-    const transactionAmount = Number(tx.amount);
-
-    if (
-      !Number.isFinite(bookingAmount) ||
-      bookingAmount <= 0 ||
-      !Number.isFinite(transactionAmount) ||
-      Math.round(bookingAmount * 100) !== payment.amount ||
-      Math.round(Math.abs(transactionAmount) * 100) !== payment.amount
-    ) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        success: false,
-        message: 'Payment amount does not match the booking.'
-      });
-    }
-
-    if (
-      booking.status === 'CANCELLED' ||
-      booking.payment_status === 'PAID' ||
-      booking.payment_status === 'ESCROW_HELD'
-    ) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({
-        success: false,
-        message: 'The booking cannot accept this payment.'
-      });
-    }
-
-    await client.query(
-      `UPDATE transactions
-       SET status = 'COMPLETED'
-       WHERE id = $1 AND status = 'PENDING'`,
-      [tx.id]
-    );
-
-    await client.query(
-      `UPDATE artisan_bookings
-       SET payment_status = 'ESCROW_HELD',
-           status = 'CONFIRMED',
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = $1`,
-      [bookingId]
-    );
-
-    await client.query('COMMIT');
+    // Both direct verification and the webhook use the same atomic
+    // settlement routine, including creation of the artisan escrow ledger.
+    const settlement = await fagaSettlePaystackPayment(payment);
 
     return res.json({
       success: true,
-      message: 'Artisan booking payment verified and marked as held in escrow.',
-      bookingId
+      message: settlement === 'ARTISAN_ESCROW'
+        ? 'Artisan booking payment verified and funds are held in escrow.'
+        : 'Artisan booking payment was already settled.',
+      bookingId,
+      alreadyPaid: settlement !== 'ARTISAN_ESCROW',
+      settlement
     });
   } catch (error) {
-    if (client) {
-      await client.query('ROLLBACK').catch(() => {});
-    }
-
     console.error(
       '[ARTISAN-PAYMENT-VERIFY]',
       error.response?.data || error.message
@@ -13912,8 +13892,6 @@ app.post('/api/services/bookings/payment/verify', authorizeRoles('customer'), as
       success: false,
       message: 'Unable to verify the artisan booking payment.'
     });
-  } finally {
-    if (client) client.release();
   }
 });
 
@@ -14152,8 +14130,33 @@ return 'JOB_ACCESS';
       throw new Error('Payment amount does not match FAGA ledger.');
     }
 
-    // A completed transaction must never be settled again.
+    // A completed transaction must never be settled again. For artisan
+    // bookings, also require the corresponding escrow ledger to exist.
     if (tx.status === 'COMPLETED') {
+      if (tx.type === 'ARTISAN_BOOKING_PAYMENT') {
+        const bookingId = Number(metadata.bookingId);
+        const escrowCheck = await client.query(
+          `SELECT e.id, e.status, ab.payment_status
+           FROM artisan_booking_escrows e
+           INNER JOIN artisan_bookings ab
+             ON ab.id = e.booking_id
+           WHERE e.payment_transaction_id = $1
+             AND e.payment_reference = $2
+             AND e.booking_id = $3`,
+          [tx.id, reference, bookingId]
+        );
+
+        if (
+          !escrowCheck.rows.length ||
+          !['HELD', 'DISPUTED', 'RELEASED'].includes(escrowCheck.rows[0].status) ||
+          !['ESCROW_HELD', 'PAID'].includes(escrowCheck.rows[0].payment_status)
+        ) {
+          throw new Error(
+            'Completed artisan payment has no escrow ledger; manual reconciliation is required.'
+          );
+        }
+      }
+
       if (ownsClient) {
         await client.query('COMMIT');
       }
@@ -14469,17 +14472,21 @@ return 'JOB_ACCESS';
       if (
         metadata.billingType !== 'artisan_booking' ||
         !Number.isSafeInteger(bookingId) ||
-        bookingId <= 0
+        bookingId <= 0 ||
+        Number(metadata.userId) !== Number(tx.user_id) ||
+        Number(metadata.transactionId) !== Number(tx.id)
       ) {
         throw new Error('Artisan booking metadata is invalid.');
       }
 
       const bookingResult = await client.query(
-        `SELECT *
-         FROM artisan_bookings
-         WHERE id = $1
-           AND customer_id = $2
-         FOR UPDATE`,
+        `SELECT ab.*, ap.user_id AS artisan_user_id
+         FROM artisan_bookings ab
+         INNER JOIN artisan_profiles ap
+           ON ap.id = ab.artisan_id
+         WHERE ab.id = $1
+           AND ab.customer_id = $2
+         FOR UPDATE OF ab`,
         [bookingId, tx.user_id]
       );
 
@@ -14490,8 +14497,32 @@ return 'JOB_ACCESS';
       }
 
       if (
-        booking.payment_status === 'ESCROW_HELD'
+        tx.description !== `Payment for artisan booking #${bookingId}`
       ) {
+        throw new Error('Artisan payment transaction description mismatch.');
+      }
+
+      if (booking.payment_status === 'ESCROW_HELD') {
+        const existingEscrow = await client.query(
+          `SELECT id, payment_transaction_id, payment_reference, status
+           FROM artisan_booking_escrows
+           WHERE booking_id = $1
+           FOR UPDATE`,
+          [bookingId]
+        );
+
+        const escrow = existingEscrow.rows[0];
+        if (
+          !escrow ||
+          Number(escrow.payment_transaction_id) !== Number(tx.id) ||
+          escrow.payment_reference !== reference ||
+          !['HELD', 'DISPUTED', 'RELEASED'].includes(escrow.status)
+        ) {
+          throw new Error(
+            'Artisan booking is marked paid but its escrow ledger requires reconciliation.'
+          );
+        }
+
         if (ownsClient) {
           await client.query('COMMIT');
         }
@@ -14500,35 +14531,91 @@ return 'JOB_ACCESS';
 
       if (
         booking.status === 'CANCELLED' ||
-        booking.payment_status === 'PAID'
+        booking.payment_status === 'PAID' ||
+        booking.payment_status === 'DISPUTED'
       ) {
         throw new Error('Artisan booking cannot accept payment.');
       }
 
       if (
-        Math.round(Number(booking.agreed_cost) * 100) !== payment.amount
+        !booking.artisan_user_id ||
+        Number(booking.artisan_user_id) === Number(tx.user_id)
+      ) {
+        throw new Error('Artisan booking provider identity is invalid.');
+      }
+
+      const amounts = artisanBookingPaymentAmounts(booking.agreed_cost);
+      const transactionAmountCents = Math.round(
+        Math.abs(Number(tx.amount)) * 100
+      );
+
+      if (
+        Math.round(amounts.gross * 100) !== payment.amount ||
+        transactionAmountCents !== payment.amount
       ) {
         throw new Error('Artisan booking amount mismatch.');
       }
 
+      // Create the financial escrow record before marking the payment
+      // complete. All three writes are part of the same DB transaction.
       await client.query(
+        `INSERT INTO artisan_booking_escrows (
+           booking_id,
+           customer_id,
+           artisan_profile_id,
+           artisan_user_id,
+           payment_transaction_id,
+           payment_reference,
+           gross_amount,
+           commission_rate,
+           commission_amount,
+           artisan_net_amount,
+           status
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'HELD')`,
+        [
+          bookingId,
+          tx.user_id,
+          booking.artisan_id,
+          booking.artisan_user_id,
+          tx.id,
+          reference,
+          amounts.gross,
+          amounts.commissionRate,
+          amounts.commission,
+          amounts.artisanNet
+        ]
+      );
+
+      const transactionUpdate = await client.query(
         `UPDATE transactions
          SET status = 'COMPLETED'
          WHERE id = $1
-           AND status = 'PENDING'`,
+           AND status = 'PENDING'
+         RETURNING id`,
         [tx.id]
       );
 
-      // Funds remain held in escrow.
-      // Do not credit the artisan wallet here.
-      await client.query(
+      if (!transactionUpdate.rows.length) {
+        throw new Error('Artisan payment transaction could not be completed.');
+      }
+
+      const bookingUpdate = await client.query(
         `UPDATE artisan_bookings
          SET payment_status = 'ESCROW_HELD',
              status = 'CONFIRMED',
              updated_at = CURRENT_TIMESTAMP
-         WHERE id = $1`,
-        [bookingId]
+         WHERE id = $1
+           AND customer_id = $2
+           AND payment_status NOT IN ('ESCROW_HELD', 'PAID')
+           AND status <> 'CANCELLED'
+         RETURNING id`,
+        [bookingId, tx.user_id]
       );
+
+      if (!bookingUpdate.rows.length) {
+        throw new Error('Artisan booking could not be moved into escrow.');
+      }
 
       if (ownsClient) {
         await client.query('COMMIT');
@@ -14554,6 +14641,20 @@ return 'JOB_ACCESS';
 
 
 }
+// ------------------------------------------------------------
+// PROVIDER BANK ACCOUNTS AND PAYOUTS
+// Authenticated provider routes and Super Admin payout controls.
+// ------------------------------------------------------------
+app.use('/api', createProviderPayoutRouter({
+  express,
+  pool,
+  axios,
+  jwt,
+  JWT_SECRET,
+  authorizeRoles,
+  authorizeSuperAdmin
+}));
+
 // ------------------------------------------------------------
 // PAYSTACK WEBHOOK ENDPOINT
 // ------------------------------------------------------------
@@ -14591,6 +14692,29 @@ app.post('/api/webhooks/paystack', async (req, res) => {
       success: true,
       message: 'FAGA Paystack webhook is reachable.'
     });
+  }
+
+  // Transfer lifecycle events are independently verified with Paystack and
+  // reconciled against the reserved provider-wallet debit before acknowledgement.
+  if (['transfer.success', 'transfer.failed', 'transfer.reversed'].includes(event.event)) {
+    try {
+      const result = await processProviderTransferWebhook({ pool, axios, event });
+      return res.status(200).json({
+        success: true,
+        message: result.duplicate ? 'Duplicate transfer event already processed.' : (result.unmatched ? 'Verified transfer event acknowledged; it is not a FAGA provider payout.' : 'Provider transfer event reconciled.'),
+        reference: result.reference,
+        status: result.status || null
+      });
+    } catch (error) {
+      console.error('[PAYSTACK-WEBHOOK] Provider transfer reconciliation failed.', {
+        reference: event.data?.reference || null,
+        message: error.response?.data?.message || error.message
+      });
+      return res.status(500).json({
+        success: false,
+        message: 'Transfer webhook processing failed. Paystack may retry this event.'
+      });
+    }
   }
 
   // We only settle successful charges here.
@@ -15337,45 +15461,558 @@ app.put('/api/artisan/profile', authorizeRoles(...ARTISAN_DASHBOARD_ROLES), asyn
   }
 });
 
-app.patch('/api/artisan/bookings/:id/status', authorizeRoles(...ARTISAN_DASHBOARD_ROLES), async (req, res) => {
-  const bookingId = Number.parseInt(req.params.id, 10);
-  const nextStatus = String(req.body.status || '').trim().toUpperCase();
-  const allowedTransitions = {
-    REQUESTED: ['CONFIRMED', 'CANCELLED'],
-    CONFIRMED: ['IN_PROGRESS', 'CANCELLED'],
-    IN_PROGRESS: ['COMPLETED']
-  };
-  if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
-    return res.status(422).json({ success: false, message: 'Invalid booking ID.' });
-  }
-  if (!['CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(nextStatus)) {
-    return res.status(422).json({ success: false, message: 'Unsupported booking status.' });
-  }
-  try {
-    const profileResult = await pool.query('SELECT id FROM artisan_profiles WHERE user_id = $1', [req.user.id]);
-    const profile = profileResult.rows[0];
-    if (!profile) return res.status(409).json({ success: false, message: 'Complete your provider profile first.' });
+// CUSTOMER: Confirm satisfactory completion and release artisan escrow.
+app.post(
+  '/api/services/bookings/:id/confirm-completion',
+  authorizeRoles('customer'),
+  async (req, res) => {
+    const bookingId = Number.parseInt(req.params.id, 10);
 
-    const currentResult = await pool.query(
-      'SELECT id, status FROM artisan_bookings WHERE id = $1 AND artisan_id = $2',
-      [bookingId, profile.id]
-    );
-    const current = currentResult.rows[0];
-    if (!current) return res.status(404).json({ success: false, message: 'Booking not found for this provider.' });
-    if (!(allowedTransitions[String(current.status).toUpperCase()] || []).includes(nextStatus)) {
-      return res.status(409).json({ success: false, message: `Cannot change booking from ${current.status} to ${nextStatus}.` });
+    if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'Invalid artisan booking ID.'
+      });
     }
-    const updated = await pool.query(
-      `UPDATE artisan_bookings SET status = $1, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2 AND artisan_id = $3 RETURNING id, status, updated_at`,
-      [nextStatus, bookingId, profile.id]
-    );
-    return res.json({ success: true, booking: updated.rows[0] });
-  } catch (error) {
-    console.error('[ARTISAN-BOOKING-STATUS-ERROR]', error.message);
-    return res.status(500).json({ success: false, message: 'Unable to update booking status.' });
+
+    let client;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      const bookingResult = await client.query(
+        `SELECT ab.*, ap.user_id AS artisan_user_id
+         FROM artisan_bookings ab
+         INNER JOIN artisan_profiles ap
+           ON ap.id = ab.artisan_id
+         WHERE ab.id = $1
+           AND ab.customer_id = $2
+         FOR UPDATE OF ab`,
+        [bookingId, req.user.id]
+      );
+
+      const booking = bookingResult.rows[0];
+
+      if (!booking) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({
+          success: false,
+          message: 'Artisan booking was not found for this customer.'
+        });
+      }
+
+      const escrowResult = await client.query(
+        `SELECT *
+         FROM artisan_booking_escrows
+         WHERE booking_id = $1
+           AND customer_id = $2
+         FOR UPDATE`,
+        [bookingId, req.user.id]
+      );
+
+      const escrow = escrowResult.rows[0];
+
+      if (!escrow) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Artisan booking escrow was not found.'
+        });
+      }
+
+      if (escrow.status === 'RELEASED') {
+        if (
+          booking.status !== 'COMPLETED' ||
+          booking.payment_status !== 'PAID' ||
+          !escrow.release_transaction_id ||
+          !escrow.commission_transaction_id ||
+          !escrow.customer_confirmed_at
+        ) {
+          throw new Error(
+            'Released artisan escrow and booking payment status are inconsistent.'
+          );
+        }
+
+        await client.query('COMMIT');
+        return res.json({
+          success: true,
+          alreadyConfirmed: true,
+          bookingId,
+          escrowStatus: 'RELEASED',
+          grossAmount: Number(escrow.gross_amount),
+          artisanPayout: Number(escrow.artisan_net_amount),
+          commission: Number(escrow.commission_amount),
+          payoutTransactionId: escrow.release_transaction_id
+        });
+      }
+
+      if (escrow.status === 'DISPUTED') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'This booking is disputed and cannot be released automatically.'
+        });
+      }
+
+      if (
+        escrow.status !== 'HELD' ||
+        escrow.release_transaction_id ||
+        escrow.commission_transaction_id
+      ) {
+        throw new Error('Artisan escrow is not available for release.');
+      }
+
+      if (
+        booking.status !== 'COMPLETED' ||
+        booking.payment_status !== 'ESCROW_HELD'
+      ) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'The artisan must mark the booking completed before you can confirm it.'
+        });
+      }
+
+      const gross = Number(escrow.gross_amount);
+      const commission = Number(escrow.commission_amount);
+      const artisanNet = Number(escrow.artisan_net_amount);
+      const commissionRate = Number(escrow.commission_rate);
+      const expectedAmounts = artisanBookingPaymentAmounts(gross, commissionRate);
+
+      if (
+        !Number.isFinite(gross) ||
+        !Number.isFinite(commission) ||
+        !Number.isFinite(artisanNet) ||
+        !Number.isFinite(commissionRate) ||
+        gross <= 0 ||
+        commission < 0 ||
+        artisanNet < 0 ||
+        commissionRate < 0 ||
+        commissionRate >= 1 ||
+        Math.round((commission + artisanNet) * 100) !== Math.round(gross * 100) ||
+        Math.round(gross * 100) !== Math.round(Number(booking.agreed_cost) * 100) ||
+        Math.round(commission * 100) !== Math.round(expectedAmounts.commission * 100) ||
+        Math.round(artisanNet * 100) !== Math.round(expectedAmounts.artisanNet * 100) ||
+        Number(escrow.customer_id) !== Number(req.user.id) ||
+        Number(escrow.artisan_profile_id) !== Number(booking.artisan_id) ||
+        Number(escrow.artisan_user_id) !== Number(booking.artisan_user_id) ||
+        Number(escrow.artisan_user_id) === Number(req.user.id)
+      ) {
+        throw new Error('Artisan escrow amounts or ownership failed validation.');
+      }
+
+      const artisanWallet = await ensureFagaWallet(
+        client,
+        escrow.artisan_user_id
+      );
+
+      const walletLock = await client.query(
+        `SELECT id
+         FROM wallets
+         WHERE id = $1
+         FOR UPDATE`,
+        [artisanWallet.id]
+      );
+
+      if (!walletLock.rows.length) {
+        throw new Error('Artisan wallet could not be locked.');
+      }
+
+      await client.query(
+        `UPDATE wallets
+         SET balance = balance + $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [artisanNet, artisanWallet.id]
+      );
+
+      const payoutTransaction = await client.query(
+        `INSERT INTO transactions (
+           wallet_id,
+           amount,
+           type,
+           status,
+           description,
+           payment_provider,
+           payment_reference
+         )
+         VALUES ($1, $2, 'ARTISAN_BOOKING_PAYOUT', 'COMPLETED',
+                 $3, 'internal', $4)
+         RETURNING id`,
+        [
+          artisanWallet.id,
+          artisanNet,
+          `Artisan payout for booking #${bookingId}`,
+          `${escrow.payment_reference}-artisan-payout`
+        ]
+      );
+
+      const commissionTransaction = await client.query(
+        `INSERT INTO transactions (
+           wallet_id,
+           amount,
+           type,
+           status,
+           description,
+           payment_provider,
+           payment_reference
+         )
+         VALUES (NULL, $1, 'ARTISAN_COMMISSION', 'COMPLETED',
+                 $2, 'internal', $3)
+         RETURNING id`,
+        [
+          commission,
+          `FAGA ${(commissionRate * 100).toFixed(4)}% commission for artisan booking #${bookingId}`,
+          `${escrow.payment_reference}-artisan-commission`
+        ]
+      );
+
+      const escrowUpdate = await client.query(
+        `UPDATE artisan_booking_escrows
+         SET status = 'RELEASED',
+             customer_confirmed_at = CURRENT_TIMESTAMP,
+             release_transaction_id = $1,
+             commission_transaction_id = $2,
+             released_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3
+           AND status = 'HELD'
+           AND release_transaction_id IS NULL
+           AND commission_transaction_id IS NULL
+         RETURNING id`,
+        [
+          payoutTransaction.rows[0].id,
+          commissionTransaction.rows[0].id,
+          escrow.id
+        ]
+      );
+
+      if (!escrowUpdate.rows.length) {
+        throw new Error('Artisan escrow release could not be confirmed.');
+      }
+
+      const bookingUpdate = await client.query(
+        `UPDATE artisan_bookings
+         SET payment_status = 'PAID',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1
+           AND customer_id = $2
+           AND status = 'COMPLETED'
+           AND payment_status = 'ESCROW_HELD'
+         RETURNING id`,
+        [bookingId, req.user.id]
+      );
+
+      if (!bookingUpdate.rows.length) {
+        throw new Error('Artisan booking payment status could not be finalized.');
+      }
+
+      await client.query('COMMIT');
+
+      return res.json({
+        success: true,
+        message: 'Completion confirmed. Artisan escrow released successfully.',
+        bookingId,
+        bookingStatus: 'COMPLETED',
+        paymentStatus: 'PAID',
+        escrowStatus: 'RELEASED',
+        grossAmount: gross,
+        artisanPayout: artisanNet,
+        commission,
+        payoutTransactionId: payoutTransaction.rows[0].id,
+        commissionTransactionId: commissionTransaction.rows[0].id
+      });
+    } catch (error) {
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error('[ARTISAN-ESCROW-RELEASE-ERROR]', error.message);
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to confirm artisan booking completion.'
+      });
+    } finally {
+      if (client) client.release();
+    }
   }
-});
+);
+
+// CUSTOMER: Dispute an artisan booking and freeze its held escrow.
+app.post(
+  '/api/services/bookings/:id/dispute',
+  authorizeRoles('customer'),
+  async (req, res) => {
+    const bookingId = Number.parseInt(req.params.id, 10);
+    const reason = String(req.body?.reason || '').trim();
+
+    if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'Invalid artisan booking ID.'
+      });
+    }
+
+    if (!reason || reason.length > 2000) {
+      return res.status(422).json({
+        success: false,
+        message: 'A dispute reason of 1 to 2000 characters is required.'
+      });
+    }
+
+    let client;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      const bookingResult = await client.query(
+        `SELECT id, status, payment_status
+         FROM artisan_bookings
+         WHERE id = $1
+           AND customer_id = $2
+         FOR UPDATE`,
+        [bookingId, req.user.id]
+      );
+
+      const booking = bookingResult.rows[0];
+
+      if (!booking) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({
+          success: false,
+          message: 'Artisan booking was not found for this customer.'
+        });
+      }
+
+      const escrowResult = await client.query(
+        `SELECT id, status
+         FROM artisan_booking_escrows
+         WHERE booking_id = $1
+           AND customer_id = $2
+         FOR UPDATE`,
+        [bookingId, req.user.id]
+      );
+
+      const escrow = escrowResult.rows[0];
+
+      if (!escrow) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'No artisan escrow exists for this booking.'
+        });
+      }
+
+      if (escrow.status === 'DISPUTED') {
+        await client.query('COMMIT');
+        return res.json({
+          success: true,
+          alreadyDisputed: true,
+          bookingId,
+          escrowStatus: 'DISPUTED'
+        });
+      }
+
+      if (escrow.status !== 'HELD' || booking.payment_status !== 'ESCROW_HELD') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Only funds still held in escrow can be disputed.'
+        });
+      }
+
+      const disputeUpdate = await client.query(
+        `UPDATE artisan_booking_escrows
+         SET status = 'DISPUTED',
+             dispute_reason = $1,
+             disputed_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2
+           AND status = 'HELD'
+         RETURNING id`,
+        [reason, escrow.id]
+      );
+
+      if (!disputeUpdate.rows.length) {
+        throw new Error('Artisan escrow dispute could not be recorded.');
+      }
+
+      await client.query('COMMIT');
+
+      return res.json({
+        success: true,
+        message: 'Dispute recorded. Artisan escrow is frozen pending review.',
+        bookingId,
+        escrowStatus: 'DISPUTED'
+      });
+    } catch (error) {
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error('[ARTISAN-ESCROW-DISPUTE-ERROR]', error.message);
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to record the artisan booking dispute.'
+      });
+    } finally {
+      if (client) client.release();
+    }
+  }
+);
+
+// ARTISAN: Update booking status without bypassing escrow controls.
+app.patch(
+  '/api/artisan/bookings/:id/status',
+  authorizeRoles(...ARTISAN_DASHBOARD_ROLES),
+  async (req, res) => {
+    const bookingId = Number.parseInt(req.params.id, 10);
+    const nextStatus = String(req.body?.status || '').trim().toUpperCase();
+
+    const allowedTransitions = {
+      REQUESTED: ['CONFIRMED', 'CANCELLED'],
+      CONFIRMED: ['IN_PROGRESS', 'CANCELLED'],
+      IN_PROGRESS: ['COMPLETED']
+    };
+
+    if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'Invalid booking ID.'
+      });
+    }
+
+    if (!['CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(nextStatus)) {
+      return res.status(422).json({
+        success: false,
+        message: 'Unsupported booking status.'
+      });
+    }
+
+    let client;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      const profileResult = await client.query(
+        'SELECT id FROM artisan_profiles WHERE user_id = $1',
+        [req.user.id]
+      );
+      const profile = profileResult.rows[0];
+
+      if (!profile) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Complete your provider profile first.'
+        });
+      }
+
+      const currentResult = await client.query(
+        `SELECT id, status, payment_status
+         FROM artisan_bookings
+         WHERE id = $1
+           AND artisan_id = $2
+         FOR UPDATE`,
+        [bookingId, profile.id]
+      );
+
+      const current = currentResult.rows[0];
+
+      if (!current) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({
+          success: false,
+          message: 'Booking not found for this provider.'
+        });
+      }
+
+      if (!(allowedTransitions[String(current.status).toUpperCase()] || []).includes(nextStatus)) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: `Cannot change booking from ${current.status} to ${nextStatus}.`
+        });
+      }
+
+      if (
+        nextStatus === 'CANCELLED' &&
+        ['ESCROW_HELD', 'PAID'].includes(String(current.payment_status).toUpperCase())
+      ) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'A paid booking cannot be cancelled through this status route. Use the dispute and refund review process.'
+        });
+      }
+
+      if (
+        ['IN_PROGRESS', 'COMPLETED'].includes(nextStatus) &&
+        current.payment_status !== 'ESCROW_HELD'
+      ) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Payment must be verified and held in escrow before work can progress.'
+        });
+      }
+
+      if (['IN_PROGRESS', 'COMPLETED'].includes(nextStatus)) {
+        const escrowResult = await client.query(
+          `SELECT status
+           FROM artisan_booking_escrows
+           WHERE booking_id = $1
+           FOR UPDATE`,
+          [bookingId]
+        );
+
+        if (!escrowResult.rows.length || escrowResult.rows[0].status !== 'HELD') {
+          await client.query('ROLLBACK');
+          return res.status(409).json({
+            success: false,
+            message: 'This booking escrow is not active. Work cannot progress while payment is disputed or unavailable.'
+          });
+        }
+      }
+
+      const updated = await client.query(
+        `UPDATE artisan_bookings
+         SET status = $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2
+           AND artisan_id = $3
+           AND status = $4
+         RETURNING id, status, payment_status, updated_at`,
+        [nextStatus, bookingId, profile.id, current.status]
+      );
+
+      if (!updated.rows.length) {
+        throw new Error('Artisan booking status update lost its concurrency check.');
+      }
+
+      await client.query('COMMIT');
+      return res.json({
+        success: true,
+        booking: updated.rows[0]
+      });
+    } catch (error) {
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error('[ARTISAN-BOOKING-STATUS-ERROR]', error.message);
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to update booking status.'
+      });
+    } finally {
+      if (client) client.release();
+    }
+  }
+);
 
 
 async function startServer() {

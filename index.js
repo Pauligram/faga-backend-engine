@@ -1574,15 +1574,6 @@ app.post('/api/auth/change-password', async (req, res) => {
 
     const user = result.rows[0];
 
-    if (user.must_change_password !== true) {
-      await client.query('ROLLBACK');
-      transactionStarted = false;
-
-      return res.status(409).json({
-        success: false,
-        message: 'No temporary password change is pending. Please log in again.'
-      });
-    }
 
     const currentPasswordMatches = await bcrypt.compare(
       currentPassword,
@@ -1624,7 +1615,7 @@ app.post('/api/auth/change-password', async (req, res) => {
         must_change_password = false,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = $2
-        AND must_change_password = true
+        AND is_active = true
       `,
       [hashedPassword, req.user.id]
     );

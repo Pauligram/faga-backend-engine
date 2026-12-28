@@ -1718,6 +1718,63 @@ app.get('/api/me', async (req, res) => {
   }
 });
 // ==========================================
+
+// UPDATE CURRENT CUSTOMER PROFILE
+app.put('/api/me', async (req, res) => {
+  const body = req.body || {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+
+  if (Object.prototype.hasOwnProperty.call(body, 'email')) {
+    return res.status(409).json({
+      success: false,
+      code: 'EMAIL_VERIFICATION_REQUIRED',
+      message: 'Email changes require a separate verification process.'
+    });
+  }
+
+  if (!name || name.length > 255 || phone.length > 50) {
+    return res.status(422).json({
+      success: false,
+      message: 'Enter a valid name and phone number.'
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `
+      UPDATE users
+      SET
+        name = $1,
+        phone = $2,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = $3
+        AND is_active = true
+      RETURNING id, name, email, phone, role, is_active, created_at, updated_at
+      `,
+      [name, phone || null, req.user.id]
+    );
+
+    if (!result.rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'User account not found.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Profile updated successfully.',
+      user: result.rows[0]
+    });
+  } catch (error) {
+    console.error('Profile update error:', error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to update your profile right now.'
+    });
+  }
+});
 // FAGA SERVICE / ROUTING CONFIGURATION
 // ==========================================
 

@@ -14,6 +14,7 @@ const {
 const http = require('http');
 const { Server } = require('socket.io');
 const app = express();
+app.set('trust proxy', 1);
 
 const PORT = process.env.PORT || 3000;
 const NODE_ENV = process.env.NODE_ENV || 'development';
@@ -2723,12 +2724,12 @@ app.post(
       //
       // Base fare:
       //
-      // economy = â‚¦1,800
-      // comfort = â‚¦2,500
-      // xl      = â‚¦3,500
+      // economy = Ã¢â€šÂ¦1,800
+      // comfort = Ã¢â€šÂ¦2,500
+      // xl      = Ã¢â€šÂ¦3,500
       //
       // Additional passengers:
-      // â‚¦150 each.
+      // Ã¢â€šÂ¦150 each.
       //
       // Actual ride fare is calculated again
       // during booking on the backend.
@@ -3206,7 +3207,7 @@ app.post(
       /*
        * Distance charge:
        *
-       * â‚¦250 per kilometre.
+       * Ã¢â€šÂ¦250 per kilometre.
        */
 
       const distanceCharge =
@@ -3224,7 +3225,7 @@ app.post(
         passengerSurcharge;
 
       /*
-       * Round to nearest â‚¦50.
+       * Round to nearest Ã¢â€šÂ¦50.
        */
 
       const fare =
@@ -3883,7 +3884,7 @@ app.patch(
 // This changes:
 //
 // SEARCHING
-//      â†“
+//      Ã¢â€ â€œ
 // DRIVER_ASSIGNED
 //
 // ==========================================
@@ -4589,7 +4590,7 @@ app.get(
 );
 
 // =========================================================
-// FAGA LIVE DRIVER GPS â€” RIDE LOCATION
+// FAGA LIVE DRIVER GPS Ã¢â‚¬â€ RIDE LOCATION
 // =========================================================
 //
 // This endpoint receives the driver's REAL GPS coordinates
@@ -5575,7 +5576,7 @@ app.patch(
         return res.status(409).json({
           success: false,
           message:
-            `Invalid ride status transition: ${currentStatus} â†’ ${requestedStatus}.`
+            `Invalid ride status transition: ${currentStatus} Ã¢â€ â€™ ${requestedStatus}.`
         });
       }
 
@@ -6583,7 +6584,7 @@ app.post(
 
       return res.status(400).json({
         error:
-          'Minimum wallet funding amount is â‚¦100.'
+          'Minimum wallet funding amount is Ã¢â€šÂ¦100.'
       });
     }
 
@@ -6839,19 +6840,10 @@ app.post(
 
       } catch (paystackError) {
 
-        await client.query(
-          `
-          UPDATE transactions
-
-          SET
-            status = 'FAILED'
-
-          WHERE id = $1
-          `,
-          [
-            transactionResult.rows[0].id
-          ]
-        );
+        // Keep the transaction PENDING when Paystack initialization
+        // cannot be confirmed. A timeout or network error does not
+        // prove that Paystack failed to create the checkout session.
+        // The payment reference remains available for reconciliation.
 
 
         console.error(
@@ -7043,29 +7035,65 @@ app.get(
         payment.status !== 'success'
       ) {
 
-        await pool.query(
-          `
-          UPDATE transactions
+        const terminalFailureStatuses = [
+          'failed',
+          'abandoned'
+        ];
 
-          SET
-            status = 'FAILED'
+        if (
+          terminalFailureStatuses.includes(
+            String(payment.status || '').toLowerCase()
+          )
+        ) {
 
-          WHERE
-            id = $1
+          await pool.query(
+            `
+            UPDATE transactions
 
-            AND status = 'PENDING'
-          `,
-          [transaction.id]
-        );
+            SET
+              status = 'FAILED'
 
+            WHERE
+              id = $1
 
-        return res.status(400).json({
+              AND status = 'PENDING'
+            `,
+            [transaction.id]
+          );
 
-          error:
-            'Payment was not successful.',
+          return res.status(400).json({
+
+            success: false,
+
+            error:
+              'Payment was not successful.',
+
+            paymentStatus:
+              payment.status,
+
+            status:
+              'FAILED'
+
+          });
+        }
+
+        // Preserve PENDING for ongoing or unfamiliar statuses.
+        // An inconclusive verification must never close a payment.
+
+        return res.status(202).json({
+
+          success: false,
+
+          message:
+            'Payment verification is still pending. Please try again shortly.',
 
           paymentStatus:
-            payment.status
+            payment.status || 'unknown',
+
+          status:
+            'PENDING',
+
+          reference
 
         });
       }
@@ -9996,28 +10024,16 @@ app.post(
       recipient
     } = req.body;
 
-
-    // ------------------------------------------
-    // VALIDATE PICKUP
-    // ------------------------------------------
-
     if (
       !pickup ||
       !pickup.address ||
       typeof pickup.latitude !== 'number' ||
       typeof pickup.longitude !== 'number'
     ) {
-
       return res.status(400).json({
-        error:
-          'Valid pickup address and coordinates are required.'
+        error: 'Valid pickup address and coordinates are required.'
       });
     }
-
-
-    // ------------------------------------------
-    // VALIDATE DESTINATION
-    // ------------------------------------------
 
     if (
       !destination ||
@@ -10025,42 +10041,26 @@ app.post(
       typeof destination.latitude !== 'number' ||
       typeof destination.longitude !== 'number'
     ) {
-
       return res.status(400).json({
-        error:
-          'Valid destination address and coordinates are required.'
+        error: 'Valid destination address and coordinates are required.'
       });
     }
-
-
-    // ------------------------------------------
-    // VALIDATE RECIPIENT
-    // ------------------------------------------
 
     if (
       !recipient ||
       !recipient.name ||
       !recipient.phone
     ) {
-
       return res.status(400).json({
-        error:
-          'Recipient name and phone number are required.'
+        error: 'Recipient name and phone number are required.'
       });
     }
 
-
-    // ------------------------------------------
-    // PACKAGE INFORMATION
-    // ------------------------------------------
-
     const packageDescription =
-      packageInfo?.description ||
-      'General package';
+      packageInfo?.description || 'General package';
 
     const packageType =
-      packageInfo?.type ||
-      'general';
+      packageInfo?.type || 'general';
 
     const rawPackageWeight = packageInfo?.weight;
 
@@ -10074,374 +10074,823 @@ app.post(
         ? 1
         : Number(rawPackageWeight);
 
-
     if (
       !Number.isFinite(packageWeight) ||
       packageWeight <= 0
     ) {
-
       return res.status(400).json({
-        error:
-          'Package weight must be greater than zero.'
+        error: 'Package weight must be greater than zero.'
       });
     }
-
-
-    // ------------------------------------------
-    // COORDINATE VALIDATION
-    // ------------------------------------------
 
     if (
       pickup.latitude < -90 ||
       pickup.latitude > 90 ||
-
       pickup.longitude < -180 ||
       pickup.longitude > 180 ||
-
       destination.latitude < -90 ||
       destination.latitude > 90 ||
-
       destination.longitude < -180 ||
       destination.longitude > 180
     ) {
-
       return res.status(400).json({
-        error:
-          'Invalid geographic coordinates.'
+        error: 'Invalid geographic coordinates.'
       });
     }
 
+    if (!process.env.PAYSTACK_SECRET_KEY) {
+      return res.status(503).json({
+        error: 'Payment provider is not configured.'
+      });
+    }
 
-    // ------------------------------------------
     const { distanceKm, deliveryFee } =
       calculateFagaDeliveryPricing(pickup, destination);
 
-    // TRANSACTION
-    // ------------------------------------------
+    const amountInKobo = Math.round(deliveryFee * 100);
 
-    const client =
-      await pool.connect();
+    if (
+      !Number.isSafeInteger(amountInKobo) ||
+      amountInKobo <= 0
+    ) {
+      return res.status(400).json({
+        error: 'Calculated delivery fee is invalid.'
+      });
+    }
+
+    // Require a stable client-generated key for every delivery submission.
+    const idempotencyKey = String(
+      req.get('Idempotency-Key') || ''
+    ).trim();
+
+    if (
+      !/^[A-Za-z0-9._:-]{16,128}$/.test(idempotencyKey)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'A valid Idempotency-Key header is required. Use the same key when retrying this delivery submission.'
+      });
+    }
+
+    // Fingerprint the normalized delivery request. Reusing a key with
+    // different delivery details must never reuse the original payment.
+    const requestFingerprint = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({
+        pickup: {
+          address: String(pickup.address).trim(),
+          latitude: pickup.latitude,
+          longitude: pickup.longitude
+        },
+        destination: {
+          address: String(destination.address).trim(),
+          latitude: destination.latitude,
+          longitude: destination.longitude
+        },
+        package: {
+          description: String(packageDescription),
+          type: String(packageType),
+          weight: packageWeight
+        },
+        recipient: {
+          name: String(recipient.name).trim(),
+          phone: String(recipient.phone).trim()
+        },
+        distanceKm: Number(distanceKm.toFixed(2)),
+        deliveryFee
+      }))
+      .digest('hex');
+
+    const client = await pool.connect();
+
+    let clientReleased = false;
+    let dbTransactionOpen = false;
+
+    let user;
+    let delivery;
+    let transaction;
+    let reference;
 
     try {
+      await client.query('BEGIN');
+      dbTransactionOpen = true;
 
+      // Serialize submissions using the same customer/idempotency key.
       await client.query(
-        'BEGIN'
+        'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+        [`${req.user.id}:${idempotencyKey}`]
       );
 
+      // Recover an earlier delivery before creating another payment.
+      const existingDeliveryResult = await client.query(
+        `
+        SELECT
+          d.id,
+          d.customer_id AS "customerId",
+          d.status,
+          d.pickup_address AS "pickupAddress",
+          d.pickup_latitude AS "pickupLatitude",
+          d.pickup_longitude AS "pickupLongitude",
+          d.dropoff_address AS "dropoffAddress",
+          d.dropoff_latitude AS "dropoffLatitude",
+          d.dropoff_longitude AS "dropoffLongitude",
+          d.package_description AS "packageDescription",
+          d.package_type AS "packageType",
+          d.package_weight AS "packageWeight",
+          d.recipient_name AS "recipientName",
+          d.recipient_phone AS "recipientPhone",
+          d.distance_km AS "distanceKm",
+          d.delivery_fee AS "deliveryFee",
+          d.payment_status AS "paymentStatus",
+          d.payment_reference AS "paymentReference",
+          d.payment_completed_at AS "paymentCompletedAt",
+          d.requested_at AS "requestedAt",
+          d.request_fingerprint AS "requestFingerprint",
+          d.payment_initialization_status AS "paymentInitializationStatus",
+          d.payment_authorization_url AS "paymentAuthorizationUrl",
+          d.payment_access_code AS "paymentAccessCode"
+        FROM deliveries d
+        WHERE d.customer_id = $1
+          AND d.idempotency_key = $2
+        LIMIT 1
+        FOR UPDATE
+        `,
+        [req.user.id, idempotencyKey]
+      );
 
-      // ----------------------------------------
-      // CREATE DELIVERY
-      // ----------------------------------------
+      const existingDelivery = existingDeliveryResult.rows[0];
 
-      const deliveryResult =
-        await client.query(
-          `
-          INSERT INTO deliveries (
+      if (existingDelivery) {
+        if (
+          !existingDelivery.requestFingerprint ||
+          existingDelivery.requestFingerprint !== requestFingerprint
+        ) {
+          await client.query('ROLLBACK');
+          dbTransactionOpen = false;
 
-            customer_id,
+          return res.status(409).json({
+            success: false,
+            error: 'This Idempotency-Key was already used with different delivery details. Use the original request details or contact support.'
+          });
+        }
 
-            status,
-
-            pickup_address,
-            pickup_latitude,
-            pickup_longitude,
-
-            dropoff_address,
-            dropoff_latitude,
-            dropoff_longitude,
-
-            package_description,
-            package_type,
-            package_weight,
-
-            recipient_name,
-            recipient_phone,
-
-            distance_km,
-            delivery_fee,
-
-            requested_at,
-            updated_at
-
-          )
-
-          VALUES (
-
-            $1,
-            'PENDING',
-
-            $2,
-            $3,
-            $4,
-
-            $5,
-            $6,
-            $7,
-
-            $8,
-            $9,
-            $10,
-
-            $11,
-            $12,
-
-            $13,
-            $14,
-
-            CURRENT_TIMESTAMP,
-            CURRENT_TIMESTAMP
-          )
-
-          RETURNING
-
-            id,
-
-            customer_id
-              AS "customerId",
-
-            status,
-
-            pickup_address
-              AS "pickupAddress",
-
-            pickup_latitude
-              AS "pickupLatitude",
-
-            pickup_longitude
-              AS "pickupLongitude",
-
-            dropoff_address
-              AS "dropoffAddress",
-
-            dropoff_latitude
-              AS "dropoffLatitude",
-
-            dropoff_longitude
-              AS "dropoffLongitude",
-
-            package_description
-              AS "packageDescription",
-
-            package_type
-              AS "packageType",
-
-            package_weight
-              AS "packageWeight",
-
-            recipient_name
-              AS "recipientName",
-
-            recipient_phone
-              AS "recipientPhone",
-
-            distance_km
-              AS "distanceKm",
-
-            delivery_fee
-              AS "deliveryFee",
-
-            requested_at
-              AS "requestedAt"
-          `,
-
-          [
-            req.user.id,
-
-            String(
-              pickup.address
-            ).trim(),
-
-            pickup.latitude,
-            pickup.longitude,
-
-            String(
-              destination.address
-            ).trim(),
-
-            destination.latitude,
-            destination.longitude,
-
-            packageDescription,
-
-            packageType,
-
-            packageWeight,
-
-            String(
-              recipient.name
-            ).trim(),
-
-            String(
-              recipient.phone
-            ).trim(),
-
-            Number(
-              distanceKm.toFixed(2)
-            ),
-
-            deliveryFee
-          ]
-        );
-
-
-      const delivery =
-        deliveryResult.rows[0];
-
-
-      // ----------------------------------------
-      // FIND AVAILABLE RIDERS
-      // ----------------------------------------
-
-      const ridersResult =
-        await client.query(
+        const existingTransactionResult = await client.query(
           `
           SELECT
-            u.id,
-            u.name,
-            u.email
-
-          FROM users u
-
-          WHERE
-            u.role = 'rider'
-
-            AND u.is_active = true
-
-            AND u.rider_available = TRUE
-
-            AND u.id <> $1
-
-            AND NOT EXISTS (
-              SELECT 1
-              FROM rides r
-              WHERE r.driver_id = u.id
-                AND r.status IN (
-                  'DRIVER_ASSIGNED',
-                  'DRIVER_ARRIVING',
-                  'DRIVER_ARRIVED',
-                  'IN_PROGRESS'
-                )
-            )
-
-            AND NOT EXISTS (
-              SELECT 1
-              FROM deliveries d
-              WHERE d.rider_id = u.id
-                AND d.status IN (
-                  'ASSIGNED',
-                  'PICKED_UP',
-                  'IN_TRANSIT'
-                )
-            )
-
-          ORDER BY
-            u.id ASC
-
-          LIMIT 10
-          `,
-          [req.user.id]
-        );
-
-
-      // ----------------------------------------
-      // CREATE RIDER OFFERS
-      // ----------------------------------------
-
-      for (
-        const rider
-        of ridersResult.rows
-      ) {
-
-        await client.query(
-          `
-          INSERT INTO delivery_matches (
-            delivery_id,
-            rider_id,
-            status
-          )
-
-          VALUES (
-            $1,
-            $2,
-            'OFFERED'
-          )
-
-          ON CONFLICT (
-            delivery_id,
-            rider_id
-          )
-
-          DO NOTHING
+            t.id,
+            t.amount,
+            t.type,
+            t.status,
+            t.description,
+            t.payment_provider AS "paymentProvider",
+            t.payment_reference AS "paymentReference"
+          FROM transactions t
+          INNER JOIN wallets w ON w.id = t.wallet_id
+          WHERE w.user_id = $1
+            AND t.payment_reference = $2
+          LIMIT 1
+          FOR UPDATE OF t
           `,
           [
-            delivery.id,
-            rider.id
+            req.user.id,
+            existingDelivery.paymentReference
           ]
         );
+
+        const existingTransaction = existingTransactionResult.rows[0];
+
+        const transactionIsValid =
+          !!existingTransaction &&
+          existingTransaction.type === 'DELIVERY_PAYMENT' &&
+          String(existingTransaction.paymentProvider || '').toLowerCase() === 'paystack' &&
+          existingTransaction.paymentReference === existingDelivery.paymentReference &&
+          existingTransaction.description ===
+            `Payment for standalone delivery #${existingDelivery.id}` &&
+          Number.isSafeInteger(
+            Math.round(Math.abs(Number(existingTransaction.amount)) * 100)
+          ) &&
+          Math.round(Math.abs(Number(existingTransaction.amount)) * 100) === amountInKobo;
+
+        if (!transactionIsValid) {
+          await client.query('ROLLBACK');
+          dbTransactionOpen = false;
+
+          return res.status(409).json({
+            success: false,
+            reconciliationRequired: true,
+            deliveryId: existingDelivery.id,
+            reference: existingDelivery.paymentReference,
+            error: 'The existing delivery payment records require reconciliation. No new payment was started.'
+          });
+        }
+
+        if (
+          existingDelivery.paymentStatus === 'PAID' &&
+          existingTransaction.status === 'COMPLETED' &&
+          existingDelivery.paymentCompletedAt &&
+          existingDelivery.status !== 'PAYMENT_PENDING'
+        ) {
+          await client.query('COMMIT');
+          dbTransactionOpen = false;
+
+          return res.status(200).json({
+            success: true,
+            alreadyPaid: true,
+            message: 'This delivery has already been paid.',
+            delivery: {
+              id: existingDelivery.id,
+              customerId: existingDelivery.customerId,
+              status: existingDelivery.status,
+              pickupAddress: existingDelivery.pickupAddress,
+              pickupLatitude: existingDelivery.pickupLatitude,
+              pickupLongitude: existingDelivery.pickupLongitude,
+              dropoffAddress: existingDelivery.dropoffAddress,
+              dropoffLatitude: existingDelivery.dropoffLatitude,
+              dropoffLongitude: existingDelivery.dropoffLongitude,
+              packageDescription: existingDelivery.packageDescription,
+              packageType: existingDelivery.packageType,
+              packageWeight: existingDelivery.packageWeight,
+              recipientName: existingDelivery.recipientName,
+              recipientPhone: existingDelivery.recipientPhone,
+              distanceKm: existingDelivery.distanceKm,
+              deliveryFee: existingDelivery.deliveryFee,
+              paymentStatus: existingDelivery.paymentStatus,
+              paymentReference: existingDelivery.paymentReference,
+              requestedAt: existingDelivery.requestedAt
+            },
+            payment: {
+              reference: existingDelivery.paymentReference,
+              amount: Number(existingDelivery.deliveryFee),
+              currency: 'NGN',
+              status: 'PAID'
+            },
+            ridersContacted: 0
+          });
+        }
+
+        if (
+          existingDelivery.paymentStatus === 'PENDING' &&
+          existingTransaction.status === 'PENDING' &&
+          existingDelivery.paymentInitializationStatus === 'READY' &&
+          existingDelivery.paymentAuthorizationUrl &&
+          existingDelivery.paymentAccessCode
+        ) {
+          await client.query('COMMIT');
+          dbTransactionOpen = false;
+
+          return res.status(200).json({
+            success: true,
+            recovered: true,
+            message: 'The existing payment checkout has been recovered.',
+            delivery: {
+              id: existingDelivery.id,
+              customerId: existingDelivery.customerId,
+              status: existingDelivery.status,
+              pickupAddress: existingDelivery.pickupAddress,
+              pickupLatitude: existingDelivery.pickupLatitude,
+              pickupLongitude: existingDelivery.pickupLongitude,
+              dropoffAddress: existingDelivery.dropoffAddress,
+              dropoffLatitude: existingDelivery.dropoffLatitude,
+              dropoffLongitude: existingDelivery.dropoffLongitude,
+              packageDescription: existingDelivery.packageDescription,
+              packageType: existingDelivery.packageType,
+              packageWeight: existingDelivery.packageWeight,
+              recipientName: existingDelivery.recipientName,
+              recipientPhone: existingDelivery.recipientPhone,
+              distanceKm: existingDelivery.distanceKm,
+              deliveryFee: existingDelivery.deliveryFee,
+              paymentStatus: existingDelivery.paymentStatus,
+              paymentReference: existingDelivery.paymentReference,
+              requestedAt: existingDelivery.requestedAt
+            },
+            payment: {
+              authorizationUrl: existingDelivery.paymentAuthorizationUrl,
+              accessCode: existingDelivery.paymentAccessCode,
+              reference: existingDelivery.paymentReference,
+              amount: Number(existingDelivery.deliveryFee),
+              currency: 'NGN',
+              status: 'PENDING'
+            },
+            ridersContacted: 0
+          });
+        }
+
+        if (
+          existingDelivery.paymentStatus === 'PENDING' &&
+          existingTransaction.status === 'PENDING' &&
+          ['INITIALIZING', 'UNKNOWN'].includes(
+            existingDelivery.paymentInitializationStatus
+          )
+        ) {
+          await client.query('COMMIT');
+          dbTransactionOpen = false;
+
+          return res.status(202).json({
+            success: true,
+            paymentPending: true,
+            reconciliationRequired:
+              existingDelivery.paymentInitializationStatus === 'UNKNOWN',
+            deliveryId: existingDelivery.id,
+            reference: existingDelivery.paymentReference,
+            status: 'PENDING',
+            initializationStatus:
+              existingDelivery.paymentInitializationStatus,
+            error: 'The original payment initialization is unresolved. Do not start another checkout or create another delivery.'
+          });
+        }
+
+        await client.query('ROLLBACK');
+        dbTransactionOpen = false;
+
+        return res.status(409).json({
+          success: false,
+          reconciliationRequired: true,
+          deliveryId: existingDelivery.id,
+          reference: existingDelivery.paymentReference,
+          error: 'The existing delivery payment state is inconsistent and requires reconciliation. No new payment was started.'
+        });
       }
 
-
-      await client.query(
-        'COMMIT'
+      const userResult = await client.query(
+        `SELECT id, email
+         FROM users
+         WHERE id = $1`,
+        [req.user.id]
       );
 
+      user = userResult.rows[0];
 
-      return res.status(201).json({
+      if (!user || !user.email) {
+        await client.query('ROLLBACK');
+        dbTransactionOpen = false;
 
-        success: true,
+        return res.status(400).json({
+          error: 'A valid customer email is required for payment.'
+        });
+      }
 
-        message:
-          ridersResult.rows.length > 0
-            ? 'Delivery request created. Searching for a dispatch rider.'
-            : 'Delivery request created. No available rider was found yet.',
+      const wallet = await ensureFagaWallet(
+        client,
+        req.user.id
+      );
 
-        delivery,
+      reference =
+        `FAGA-DELIVERY-${req.user.id}-${Date.now()}-${crypto.randomUUID()}`;
 
-        ridersContacted:
-          ridersResult.rows.length
+      const deliveryResult = await client.query(
+        `
+        INSERT INTO deliveries (
+          customer_id,
+          status,
+          pickup_address,
+          pickup_latitude,
+          pickup_longitude,
+          dropoff_address,
+          dropoff_latitude,
+          dropoff_longitude,
+          package_description,
+          package_type,
+          package_weight,
+          recipient_name,
+          recipient_phone,
+          distance_km,
+          delivery_fee,
+          payment_status,
+          payment_reference,
+          idempotency_key,
+          request_fingerprint,
+          payment_initialization_status,
+          requested_at,
+          updated_at
+        )
+        VALUES (
+          $1,
+          'PAYMENT_PENDING',
+          $2, $3, $4,
+          $5, $6, $7,
+          $8, $9, $10,
+          $11, $12,
+          $13, $14,
+          'PENDING',
+          $15,
+          $16,
+          $17,
+          'INITIALIZING',
+          CURRENT_TIMESTAMP,
+          CURRENT_TIMESTAMP
+        )
+        RETURNING
+          id,
+          customer_id AS "customerId",
+          status,
+          pickup_address AS "pickupAddress",
+          pickup_latitude AS "pickupLatitude",
+          pickup_longitude AS "pickupLongitude",
+          dropoff_address AS "dropoffAddress",
+          dropoff_latitude AS "dropoffLatitude",
+          dropoff_longitude AS "dropoffLongitude",
+          package_description AS "packageDescription",
+          package_type AS "packageType",
+          package_weight AS "packageWeight",
+          recipient_name AS "recipientName",
+          recipient_phone AS "recipientPhone",
+          distance_km AS "distanceKm",
+          delivery_fee AS "deliveryFee",
+          payment_status AS "paymentStatus",
+          payment_reference AS "paymentReference",
+          requested_at AS "requestedAt"
+        `,
+        [
+          req.user.id,
+          String(pickup.address).trim(),
+          pickup.latitude,
+          pickup.longitude,
+          String(destination.address).trim(),
+          destination.latitude,
+          destination.longitude,
+          packageDescription,
+          packageType,
+          packageWeight,
+          String(recipient.name).trim(),
+          String(recipient.phone).trim(),
+          Number(distanceKm.toFixed(2)),
+          deliveryFee,
+          reference,
+          idempotencyKey,
+          requestFingerprint
+        ]
+      );
 
-      });
+      delivery = deliveryResult.rows[0];
 
+      const transactionResult = await client.query(
+        `
+        INSERT INTO transactions (
+          wallet_id,
+          amount,
+          type,
+          status,
+          description,
+          payment_provider,
+          payment_reference
+        )
+        VALUES (
+          $1,
+          $2,
+          'DELIVERY_PAYMENT',
+          'PENDING',
+          $3,
+          'paystack',
+          $4
+        )
+        RETURNING
+          id,
+          amount,
+          type,
+          status,
+          description,
+          payment_provider AS "paymentProvider",
+          payment_reference AS "paymentReference",
+          created_at AS "createdAt"
+        `,
+        [
+          wallet.id,
+          -deliveryFee,
+          `Payment for standalone delivery #${delivery.id}`,
+          reference
+        ]
+      );
+
+      transaction = transactionResult.rows[0];
+
+      await client.query('COMMIT');
+      dbTransactionOpen = false;
 
     } catch (error) {
-
-      await client.query(
-        'ROLLBACK'
-      );
+      if (dbTransactionOpen) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
 
       console.error(
-        'FAGA delivery creation error:',
+        'FAGA standalone delivery creation error:',
         error
       );
 
       return res.status(500).json({
-
-        error:
-          'Unable to create delivery request.',
-
+        error: 'Unable to create delivery payment request.',
         details:
           process.env.NODE_ENV === 'production'
             ? undefined
             : error.message
-
       });
 
     } finally {
+      if (!clientReleased) {
+        client.release();
+        clientReleased = true;
+      }
+    }
 
-      client.release();
+    // The delivery and pending transaction are safely committed.
+    // No rider offers are created until verified payment settlement.
 
+    try {
+      const paystackResponse = await axios.post(
+        'https://api.paystack.co/transaction/initialize',
+        {
+          email: user.email,
+          amount: amountInKobo,
+          reference,
+          callback_url:
+            process.env.PAYSTACK_CALLBACK_URL ||
+            'https://faga-frontend-portal.vercel.app/user-portal/dashboard.html',
+          metadata: {
+            paymentType: 'DELIVERY_PAYMENT',
+            billingType: 'standalone_delivery',
+            deliveryId: delivery.id,
+            userId: req.user.id,
+            transactionId: transaction.id,
+            amount: deliveryFee
+          }
+        },
+        {
+          headers: {
+            Authorization:
+              `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 15000
+        }
+      );
+
+      const paystackData = paystackResponse.data?.data;
+
+      if (
+        paystackResponse.data?.status !== true ||
+        !paystackData?.authorization_url ||
+        !paystackData?.access_code ||
+        paystackData.reference !== reference
+      ) {
+        throw new Error(
+          paystackResponse.data?.message ||
+          'Paystack returned an invalid initialization response.'
+        );
+      }
+
+      // Persist the original Paystack checkout before returning it.
+      const initializationUpdate = await pool.query(
+        `
+        UPDATE deliveries
+        SET payment_initialization_status = 'READY',
+            payment_authorization_url = $1,
+            payment_access_code = $2,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $3
+          AND customer_id = $4
+          AND payment_reference = $5
+          AND payment_status = 'PENDING'
+          AND payment_initialization_status = 'INITIALIZING'
+        RETURNING id
+        `,
+        [
+          paystackData.authorization_url,
+          paystackData.access_code,
+          delivery.id,
+          req.user.id,
+          reference
+        ]
+      );
+
+      if (initializationUpdate.rowCount !== 1) {
+        // A webhook may have settled this payment before the checkout
+        // session could be persisted. Re-read the authoritative state.
+        const settlementStateResult = await pool.query(
+          `
+          SELECT
+            d.*,
+            t.status AS "transactionStatus"
+          FROM deliveries d
+          INNER JOIN transactions t
+            ON t.payment_reference = d.payment_reference
+           AND t.type = 'DELIVERY_PAYMENT'
+           AND LOWER(t.payment_provider) = 'paystack'
+          INNER JOIN wallets w
+            ON w.id = t.wallet_id
+           AND w.user_id = d.customer_id
+          WHERE d.id = $1
+            AND d.customer_id = $2
+            AND d.payment_reference = $3
+          LIMIT 1
+          `,
+          [delivery.id, req.user.id, reference]
+        );
+
+        const settledDelivery = settlementStateResult.rows[0];
+
+        if (
+          settledDelivery &&
+          settledDelivery.payment_status === 'PAID' &&
+          settledDelivery.transactionStatus === 'COMPLETED' &&
+          settledDelivery.payment_completed_at &&
+          settledDelivery.status !== 'PAYMENT_PENDING'
+        ) {
+          return res.status(200).json({
+            success: true,
+            alreadyPaid: true,
+            paymentPending: false,
+            message: 'Delivery payment was successfully confirmed.',
+            delivery: settledDelivery,
+            payment: {
+              reference,
+              amount: deliveryFee,
+              currency: 'NGN',
+              status: 'PAID'
+            },
+            ridersContacted: 0
+          });
+        }
+
+        return res.status(202).json({
+          success: true,
+          paymentPending: true,
+          reconciliationRequired: true,
+          deliveryId: delivery.id,
+          reference,
+          status: 'PENDING',
+          error: 'Paystack returned a checkout session, but FAGA could not safely persist its state. Do not initialize another payment.'
+        });
+      }
+
+      return res.status(201).json({
+        success: true,
+        message: 'Delivery created. Complete payment to request a rider.',
+        delivery,
+        payment: {
+          authorizationUrl: paystackData.authorization_url,
+          accessCode: paystackData.access_code,
+          reference,
+          amount: deliveryFee,
+          currency: 'NGN',
+          status: 'PENDING'
+        },
+        ridersContacted: 0
+      });
+
+    } catch (paystackError) {
+      // An initialization error may be ambiguous. Never create another
+      // checkout automatically for this delivery or overwrite a payment
+      // that a webhook has already settled.
+      await pool.query(
+        `
+        UPDATE deliveries
+        SET payment_initialization_status = 'UNKNOWN',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1
+          AND customer_id = $2
+          AND payment_reference = $3
+          AND payment_status = 'PENDING'
+          AND payment_initialization_status = 'INITIALIZING'
+        `,
+        [
+          delivery.id,
+          req.user.id,
+          reference
+        ]
+      ).catch((updateError) => {
+        console.error(
+          'FAGA delivery initialization-state update failed:',
+          updateError.message
+        );
+      });
+
+      console.error(
+        'FAGA delivery Paystack initialization error:',
+        paystackError.response?.data ||
+        paystackError.message
+      );
+
+      return res.status(502).json({
+        success: false,
+        paymentPending: true,
+        deliveryId: delivery.id,
+        reference,
+        status: 'PENDING',
+        error:
+          paystackError.response?.data?.message ||
+          'Unable to confirm Paystack initialization. The payment remains pending; do not create another delivery until this reference is reconciled.'
+      });
     }
   }
 );
 
+app.post(
+  '/api/deliveries/payment/verify',
+  authorizeRoles('customer'),
+  async (req, res) => {
+    const reference = String(req.body?.reference || '').trim();
 
-// ==================================================
+    if (!reference) {
+      return res.status(422).json({
+        success: false,
+        message: 'Payment reference is required.'
+      });
+    }
 
+    if (!process.env.PAYSTACK_SECRET_KEY) {
+      return res.status(503).json({
+        success: false,
+        message: 'Payment verification is unavailable.'
+      });
+    }
 
-// ==================================================
-// CUSTOMER: DELIVERY HISTORY
-// ==================================================
+    try {
+      const gatewayResponse = await axios.get(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`
+          },
+          timeout: 15000
+        }
+      );
 
+      const payment = gatewayResponse.data?.data;
+
+      if (
+        gatewayResponse.data?.status !== true ||
+        !payment ||
+        payment.status !== 'success' ||
+        payment.reference !== reference ||
+        payment.currency !== 'NGN' ||
+        !Number.isSafeInteger(payment.amount) ||
+        payment.amount <= 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'Paystack payment verification failed.'
+        });
+      }
+
+      const metadata = payment.metadata || {};
+      const deliveryId = Number(metadata.deliveryId);
+      const transactionId = Number(metadata.transactionId);
+      const customerId = Number(req.user.id);
+
+      if (
+        metadata.billingType !== 'standalone_delivery' ||
+        !Number.isSafeInteger(deliveryId) ||
+        deliveryId <= 0 ||
+        !Number.isSafeInteger(transactionId) ||
+        transactionId <= 0 ||
+        Number(metadata.userId) !== customerId
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'Delivery payment metadata is invalid.'
+        });
+      }
+
+      const settlement = await fagaSettlePaystackPayment(payment);
+
+      if (
+        settlement !== 'DELIVERY_PAYMENT' &&
+        settlement !== 'ALREADY_SETTLED'
+      ) {
+        console.error(
+          '[DELIVERY-PAYMENT-VERIFY] Unexpected settlement result:',
+          settlement
+        );
+
+        return res.status(409).json({
+          success: false,
+          message: 'Delivery payment could not be settled.'
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: settlement === 'DELIVERY_PAYMENT'
+          ? 'Delivery payment verified. Your delivery is now awaiting a rider.'
+          : 'Delivery payment was already settled.',
+        deliveryId,
+        reference,
+        paymentStatus: 'PAID',
+        alreadyPaid: settlement === 'ALREADY_SETTLED'
+      });
+
+    } catch (error) {
+      console.error(
+        '[DELIVERY-PAYMENT-VERIFY]',
+        error.response?.data || error.message
+      );
+
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to verify and settle the delivery payment. You may retry verification using the same reference.'
+      });
+    }
+  }
+);
 app.get(
   '/api/deliveries',
   authorizeRoles('customer'),
@@ -10467,6 +10916,9 @@ app.get(
           recipient_phone AS "recipientPhone",
           distance_km AS "distanceKm",
           delivery_fee AS "deliveryFee",
+          payment_status AS "paymentStatus",
+          payment_reference AS "paymentReference",
+          payment_completed_at AS "paymentCompletedAt",
           requested_at AS "requestedAt",
           accepted_at AS "acceptedAt",
           picked_up_at AS "pickedUpAt",
@@ -11569,120 +12021,266 @@ app.get(
 
 app.post(
   '/api/rider/deliveries/:id/complete',
-
   authorizeRoles('rider'),
-
   async (req, res) => {
+    const deliveryId = Number.parseInt(req.params.id, 10);
 
-    const deliveryId =
-      Number.parseInt(
-        req.params.id,
-        10
-      );
-
-
-    if (
-      !Number.isInteger(
-        deliveryId
-      )
-    ) {
-
+    if (!Number.isSafeInteger(deliveryId) || deliveryId <= 0) {
       return res.status(400).json({
-        error:
-          'Invalid delivery ID.'
+        success: false,
+        message: 'Invalid delivery ID.'
       });
     }
 
+    const client = await pool.connect();
+    let transactionOpen = false;
 
     try {
+      await client.query('BEGIN');
+      transactionOpen = true;
 
-      const result =
-        await pool.query(
-          `
-          UPDATE deliveries
+      const deliveryResult = await client.query(
+        `SELECT *
+         FROM deliveries
+         WHERE id = $1
+           AND rider_id = $2
+         FOR UPDATE`,
+        [deliveryId, req.user.id]
+      );
 
-          SET
+      const delivery = deliveryResult.rows[0];
 
-            status = 'DELIVERED',
+      if (!delivery) {
+        await client.query('ROLLBACK');
+        transactionOpen = false;
 
-            delivered_at =
-              CURRENT_TIMESTAMP,
-
-            updated_at =
-              CURRENT_TIMESTAMP
-
-          WHERE
-
-            id = $1
-
-            AND rider_id = $2
-
-            AND status = 'IN_TRANSIT'
-
-          RETURNING *
-          `,
-          [
-            deliveryId,
-            req.user.id
-          ]
-        );
-
-
-      if (
-        result.rows.length === 0
-      ) {
-
-        const delivery =
-          await getAuthorizedDelivery(
-            deliveryId,
-            req.user.id
-          );
-
-
-        if (!delivery) {
-
-          return res.status(404).json({
-            error:
-              'Delivery not found.'
-          });
-        }
-
-
-        return res.status(409).json({
-          error:
-            `Delivery cannot be completed from its current status: ${delivery.status}.`
+        return res.status(404).json({
+          success: false,
+          message: 'Delivery not found.'
         });
       }
 
+      const payoutReference = `FAGA-DELIVERY-PAYOUT-${deliveryId}`;
+
+      if (delivery.status === 'DELIVERED') {
+        const existingPayout = await client.query(
+          `SELECT
+             t.id,
+             t.wallet_id,
+             t.amount,
+             t.type,
+             t.status,
+             w.user_id AS wallet_user_id
+           FROM transactions t
+           LEFT JOIN wallets w ON w.id = t.wallet_id
+           WHERE t.payment_provider = 'faga'
+             AND t.payment_reference = $1
+           LIMIT 1`,
+          [payoutReference]
+        );
+
+        const payout = existingPayout.rows[0];
+        const expectedDeliveryFee = Number(delivery.delivery_fee);
+
+        const payoutIsValid =
+          payout &&
+          Number(payout.wallet_user_id) === Number(req.user.id) &&
+          Number.isFinite(expectedDeliveryFee) &&
+          expectedDeliveryFee > 0 &&
+          Math.round(Number(payout.amount) * 100) ===
+            Math.round(expectedDeliveryFee * 100) &&
+          payout.type === 'DELIVERY_EARNING' &&
+          payout.status === 'COMPLETED';
+
+        if (!payoutIsValid) {
+          await client.query('ROLLBACK');
+          transactionOpen = false;
+
+          return res.status(409).json({
+            success: false,
+            message: 'Delivery is already marked delivered, but its rider payout is missing or failed integrity validation. Administrative reconciliation is required.'
+          });
+        }
+
+        await client.query('COMMIT');
+        transactionOpen = false;
+
+        return res.json({
+          success: true,
+          alreadyCompleted: true,
+          payoutStatus: 'COMPLETED',
+          message: 'Delivery was already completed and its rider payout passed integrity validation.',
+          deliveryId
+        });
+      }
+      if (delivery.status !== 'IN_TRANSIT') {
+        await client.query('ROLLBACK');
+        transactionOpen = false;
+
+        return res.status(409).json({
+          success: false,
+          message: `Delivery cannot be completed from its current status: ${delivery.status}.`
+        });
+      }
+
+      const packageType = String(delivery.package_type || '').toUpperCase();
+
+      if (packageType === 'MARKETPLACE') {
+        const orderResult = await client.query(
+          `SELECT id
+           FROM marketplace_orders
+           WHERE delivery_id = $1
+             AND payment_status = 'PAID'
+           FOR UPDATE`,
+          [deliveryId]
+        );
+
+        if (!orderResult.rows.length) {
+          await client.query('ROLLBACK');
+          transactionOpen = false;
+
+          return res.status(409).json({
+            success: false,
+            message: 'The linked marketplace order is not confirmed as paid. Rider payout is blocked.'
+          });
+        }
+      } else if (delivery.payment_status !== 'PAID') {
+        await client.query('ROLLBACK');
+        transactionOpen = false;
+
+        return res.status(409).json({
+          success: false,
+          message: 'Delivery payment must be confirmed before rider payout.'
+        });
+      }
+
+      const deliveryFee = Number(delivery.delivery_fee);
+
+      if (!Number.isFinite(deliveryFee) || deliveryFee <= 0) {
+        throw new Error('Delivery fee is invalid; rider payout cannot be calculated.');
+      }
+
+      const riderWallet = await ensureFagaWallet(
+        client,
+        req.user.id
+      );
+
+      // The unique FAGA payout reference prevents a second credit.
+      // The ledger insert and wallet credit share this DB transaction.
+      const payoutInsert = await client.query(
+        `INSERT INTO transactions (
+           wallet_id,
+           amount,
+           type,
+           status,
+           description,
+           payment_provider,
+           payment_reference
+         )
+         VALUES (
+           $1,
+           $2,
+           'DELIVERY_EARNING',
+           'COMPLETED',
+           $3,
+           'faga',
+           $4
+         )
+         ON CONFLICT (payment_provider, payment_reference)
+         WHERE payment_reference IS NOT NULL
+         DO NOTHING
+         RETURNING id`,
+        [
+          riderWallet.id,
+          deliveryFee,
+          `Full delivery earnings for FAGA delivery #${deliveryId}`,
+          payoutReference
+        ]
+      );
+
+      if (payoutInsert.rows.length) {
+        await client.query(
+          `UPDATE wallets
+           SET balance = balance + $1,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $2`,
+          [deliveryFee, riderWallet.id]
+        );
+      } else {
+        const existingPayout = await client.query(
+          `SELECT wallet_id, amount, type, status
+           FROM transactions
+           WHERE payment_provider = 'faga'
+             AND payment_reference = $1
+           LIMIT 1`,
+          [payoutReference]
+        );
+
+        const payout = existingPayout.rows[0];
+
+        if (
+          !payout ||
+          Number(payout.wallet_id) !== Number(riderWallet.id) ||
+          Math.round(Number(payout.amount) * 100) !== Math.round(deliveryFee * 100) ||
+          payout.type !== 'DELIVERY_EARNING' ||
+          payout.status !== 'COMPLETED'
+        ) {
+          throw new Error('Existing delivery payout failed integrity validation.');
+        }
+      }
+
+      const deliveryUpdate = await client.query(
+        `UPDATE deliveries
+         SET status = 'DELIVERED',
+             delivered_at = COALESCE(delivered_at, CURRENT_TIMESTAMP),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1
+           AND rider_id = $2
+           AND status = 'IN_TRANSIT'
+         RETURNING *`,
+        [deliveryId, req.user.id]
+      );
+
+      if (!deliveryUpdate.rows.length) {
+        throw new Error('Delivery status could not be updated after payout processing.');
+      }
+
+      await client.query('COMMIT');
+      transactionOpen = false;
 
       return res.json({
-
         success: true,
-
-        message:
-          'Delivery completed successfully.',
-
-        delivery:
-          result.rows[0]
-
+        message: 'Delivery completed and rider payout recorded successfully.',
+        delivery: deliveryUpdate.rows[0],
+        payout: {
+          type: 'DELIVERY_EARNING',
+          amount: deliveryFee,
+          currency: 'NGN',
+          status: 'COMPLETED',
+          alreadyCredited: payoutInsert.rows.length === 0
+        }
       });
 
     } catch (error) {
+      if (transactionOpen) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
 
       console.error(
-        'FAGA delivery completion error:',
-        error
+        '[FAGA-DELIVERY-COMPLETION-PAYOUT]',
+        error.message
       );
 
       return res.status(500).json({
-        error:
-          'Unable to complete delivery.'
+        success: false,
+        message: 'Unable to complete delivery and record rider payout.'
       });
+
+    } finally {
+      client.release();
     }
   }
 );
-
-
 // ==================================================
 // CUSTOMER: CANCEL DELIVERY
 // ==================================================
@@ -14130,9 +14728,172 @@ return 'JOB_ACCESS';
       throw new Error('Payment amount does not match FAGA ledger.');
     }
 
-    // A completed transaction must never be settled again. For artisan
-    // bookings, also require the corresponding escrow ledger to exist.
+    // A completed transaction must never be settled again. Verify that
+    // standalone delivery payments still match their paid delivery record.
     if (tx.status === 'COMPLETED') {
+      if (tx.type === 'MARKETPLACE_PAYMENT') {
+        const orderId = Number(metadata.orderId);
+
+        if (
+          !Number.isSafeInteger(orderId) ||
+          orderId <= 0 ||
+          Number(metadata.userId) !== Number(tx.user_id) ||
+          Number(metadata.transactionId) !== Number(tx.id) ||
+          tx.description !== `Marketplace Settlement Order #${orderId}`
+        ) {
+          throw new Error(
+            'Completed marketplace payment metadata is invalid; reconciliation is required.'
+          );
+        }
+
+        const orderCheck = await client.query(
+          `SELECT *
+           FROM marketplace_orders
+           WHERE id = $1
+             AND customer_id = $2
+           FOR UPDATE`,
+          [orderId, tx.user_id]
+        );
+
+        const paidOrder = orderCheck.rows[0];
+
+        if (
+          !paidOrder ||
+          paidOrder.payment_status !== 'PAID' ||
+          paidOrder.status === 'CANCELLED'
+        ) {
+          throw new Error(
+            'Completed marketplace payment has no matching paid order; manual reconciliation is required.'
+          );
+        }
+
+        const sellerCheck = await client.query(
+          `SELECT user_id
+           FROM seller_profiles
+           WHERE id = $1`,
+          [paidOrder.store_id]
+        );
+
+        const seller = sellerCheck.rows[0];
+
+        if (
+          !seller ||
+          !seller.user_id ||
+          Number(seller.user_id) === Number(tx.user_id)
+        ) {
+          throw new Error(
+            'Completed marketplace payment seller could not be verified.'
+          );
+        }
+
+        const escrowCheck = await client.query(
+          `SELECT
+             seller_user_id,
+             product_subtotal,
+             commission_amount,
+             seller_net_amount,
+             delivery_fee,
+             status,
+             release_transaction_id,
+             released_at
+           FROM marketplace_order_escrows
+           WHERE order_id = $1
+           FOR UPDATE`,
+          [orderId]
+        );
+
+        const escrow = escrowCheck.rows[0];
+
+        const productSubtotal = Number(paidOrder.total_amount);
+        const deliveryFee = Number(paidOrder.delivery_fee);
+        const totalPayable = productSubtotal + deliveryFee;
+
+        const expectedCommission =
+          Math.round(productSubtotal * 10) / 100;
+
+        const expectedSellerNet =
+          Math.round((productSubtotal - expectedCommission) * 100) / 100;
+
+        const toKobo = (value) => Math.round(Number(value) * 100);
+
+        if (
+          !Number.isFinite(productSubtotal) ||
+          productSubtotal <= 0 ||
+          !Number.isFinite(deliveryFee) ||
+          deliveryFee < 0 ||
+          !Number.isSafeInteger(Math.round(totalPayable * 100)) ||
+          Math.round(totalPayable * 100) !== payment.amount ||
+          !escrow ||
+          Number(escrow.seller_user_id) !== Number(seller.user_id) ||
+          toKobo(escrow.product_subtotal) !== toKobo(productSubtotal) ||
+          toKobo(escrow.commission_amount) !== toKobo(expectedCommission) ||
+          toKobo(escrow.seller_net_amount) !== toKobo(expectedSellerNet) ||
+          toKobo(escrow.delivery_fee) !== toKobo(deliveryFee) ||
+          !['HELD', 'RELEASED'].includes(escrow.status) ||
+          (
+            escrow.status === 'HELD' &&
+            (escrow.release_transaction_id || escrow.released_at)
+          ) ||
+          (
+            escrow.status === 'RELEASED' &&
+            (!escrow.release_transaction_id || !escrow.released_at)
+          )
+        ) {
+          throw new Error(
+            'Completed marketplace payment does not match its order and escrow ledger; manual reconciliation is required.'
+          );
+        }
+      }
+
+      if (tx.type === 'DELIVERY_PAYMENT') {
+        const deliveryId = Number(metadata.deliveryId);
+
+        if (
+          !Number.isSafeInteger(deliveryId) ||
+          deliveryId <= 0 ||
+          metadata.paymentType !== 'DELIVERY_PAYMENT' ||
+          metadata.billingType !== 'standalone_delivery' ||
+          Number(metadata.userId) !== Number(tx.user_id) ||
+          Number(metadata.transactionId) !== Number(tx.id) ||
+          tx.description !== `Payment for standalone delivery #${deliveryId}`
+        ) {
+          throw new Error(
+            'Completed delivery payment metadata is invalid; reconciliation is required.'
+          );
+        }
+
+        const deliveryCheck = await client.query(
+          `SELECT
+             id,
+             customer_id,
+             status,
+             payment_status,
+             payment_reference,
+             payment_completed_at,
+             delivery_fee
+           FROM deliveries
+           WHERE id = $1
+             AND customer_id = $2
+           FOR UPDATE`,
+          [deliveryId, tx.user_id]
+        );
+
+        const settledDelivery = deliveryCheck.rows[0];
+
+        if (
+          !settledDelivery ||
+          String(settledDelivery.payment_reference || '') !== reference ||
+          settledDelivery.payment_status !== 'PAID' ||
+          !settledDelivery.payment_completed_at ||
+          settledDelivery.status === 'PAYMENT_PENDING' ||
+          Math.round(Number(settledDelivery.delivery_fee) * 100) !== payment.amount
+        ) {
+          throw new Error(
+            'Completed delivery payment does not match a fully paid delivery; manual reconciliation is required.'
+          );
+        }
+      }
+
       if (tx.type === 'ARTISAN_BOOKING_PAYMENT') {
         const bookingId = Number(metadata.bookingId);
         const escrowCheck = await client.query(
@@ -14364,10 +15125,9 @@ return 'JOB_ACCESS';
       }
 
       if (order.payment_status === 'PAID') {
-        if (ownsClient) {
-          await client.query('COMMIT');
-        }
-        return 'MARKETPLACE_ALREADY_PAID';
+        throw new Error(
+          'Marketplace order is already marked PAID while this payment transaction is not completed; manual reconciliation is required.'
+        );
       }
 
       if (order.status === 'CANCELLED') {
@@ -14623,6 +15383,172 @@ return 'JOB_ACCESS';
       return 'ARTISAN_ESCROW';
     }
 
+    // --------------------------------------------------------
+    // 5. STANDALONE DELIVERY PAYMENT
+    // --------------------------------------------------------
+
+    if (tx.type === 'DELIVERY_PAYMENT') {
+      const deliveryId = Number(metadata.deliveryId);
+
+      if (
+        !Number.isSafeInteger(deliveryId) ||
+        deliveryId <= 0 ||
+        metadata.paymentType !== 'DELIVERY_PAYMENT' ||
+        metadata.billingType !== 'standalone_delivery' ||
+        Number(metadata.userId) !== Number(tx.user_id) ||
+        Number(metadata.transactionId) !== Number(tx.id)
+      ) {
+        throw new Error('Delivery payment metadata is invalid.');
+      }
+
+      if (
+        tx.description !== `Payment for standalone delivery #${deliveryId}`
+      ) {
+        throw new Error('Delivery payment transaction description mismatch.');
+      }
+
+      const deliveryResult = await client.query(
+        `SELECT *
+         FROM deliveries
+         WHERE id = $1
+           AND customer_id = $2
+         FOR UPDATE`,
+        [deliveryId, tx.user_id]
+      );
+
+      const delivery = deliveryResult.rows[0];
+
+      if (
+        !delivery ||
+        String(delivery.payment_reference || '') !== reference
+      ) {
+        throw new Error('Delivery payment ownership or reference mismatch.');
+      }
+
+      if (delivery.payment_status === 'PAID') {
+        throw new Error(
+          'Delivery is already marked paid but its payment transaction is not completed; reconciliation is required.'
+        );
+      }
+
+      if (
+        delivery.status !== 'PAYMENT_PENDING' ||
+        delivery.payment_status !== 'PENDING'
+      ) {
+        throw new Error('Delivery is not eligible for payment settlement.');
+      }
+
+      const deliveryFee = Number(delivery.delivery_fee);
+      const expectedDeliveryCents = Math.round(deliveryFee * 100);
+      const transactionCents = Math.round(
+        Math.abs(Number(tx.amount)) * 100
+      );
+
+      if (
+        !Number.isFinite(deliveryFee) ||
+        deliveryFee <= 0 ||
+        !Number.isSafeInteger(expectedDeliveryCents) ||
+        expectedDeliveryCents !== payment.amount ||
+        transactionCents !== payment.amount
+      ) {
+        throw new Error('Standalone delivery payment amount mismatch.');
+      }
+
+      const transactionUpdate = await client.query(
+        `UPDATE transactions
+         SET status = 'COMPLETED'
+         WHERE id = $1
+           AND status = 'PENDING'
+         RETURNING id`,
+        [tx.id]
+      );
+
+      if (!transactionUpdate.rows.length) {
+        throw new Error('Delivery payment transaction could not be completed.');
+      }
+
+      const deliveryUpdate = await client.query(
+        `UPDATE deliveries
+         SET payment_status = 'PAID',
+             payment_completed_at = CURRENT_TIMESTAMP,
+             payment_initialization_status = 'SETTLED',
+             status = 'PENDING',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1
+           AND customer_id = $2
+           AND payment_status = 'PENDING'
+           AND status = 'PAYMENT_PENDING'
+         RETURNING id`,
+        [deliveryId, tx.user_id]
+      );
+
+      if (!deliveryUpdate.rows.length) {
+        throw new Error('Delivery could not be activated after payment.');
+      }
+
+      // Only paid standalone deliveries can enter rider matching.
+      const ridersResult = await client.query(
+        `
+        SELECT
+          u.id
+
+        FROM users u
+
+        WHERE
+          u.role = 'rider'
+          AND u.is_active = true
+          AND u.rider_available = TRUE
+          AND u.id <> $1
+
+          AND NOT EXISTS (
+            SELECT 1
+            FROM rides r
+            WHERE r.driver_id = u.id
+              AND r.status IN (
+                'DRIVER_ASSIGNED',
+                'DRIVER_ARRIVING',
+                'DRIVER_ARRIVED',
+                'IN_PROGRESS'
+              )
+          )
+
+          AND NOT EXISTS (
+            SELECT 1
+            FROM deliveries d
+            WHERE d.rider_id = u.id
+              AND d.status IN (
+                'ASSIGNED',
+                'PICKED_UP',
+                'IN_TRANSIT'
+              )
+          )
+
+        ORDER BY u.id ASC
+        LIMIT 10
+        `,
+        [tx.user_id]
+      );
+
+      for (const rider of ridersResult.rows) {
+        await client.query(
+          `INSERT INTO delivery_matches (
+             delivery_id,
+             rider_id,
+             status
+           )
+           VALUES ($1, $2, 'OFFERED')
+           ON CONFLICT (delivery_id, rider_id)
+           DO NOTHING`,
+          [deliveryId, rider.id]
+        );
+      }
+
+      if (ownsClient) {
+        await client.query('COMMIT');
+      }
+
+      return 'DELIVERY_PAYMENT';
+    }
     throw new Error(
       `Unsupported FAGA Paystack transaction type: ${tx.type}`
     );

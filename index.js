@@ -119,6 +119,28 @@ const registerLimiter = rateLimit({
   }
 });
 
+const forgotPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many password recovery requests. Please try again later.'
+  }
+});
+
+const resetPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many password reset attempts. Please try again later.'
+  }
+});
+
 // ==========================================
 // HEALTH CHECK
 // ==========================================
@@ -267,6 +289,25 @@ const initDatabase = async () => {
 
     ALTER TABLE users
       ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id BIGSERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash CHAR(64) NOT NULL UNIQUE,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS password_reset_tokens_user_idx
+      ON password_reset_tokens(user_id);
+
+    CREATE INDEX IF NOT EXISTS password_reset_tokens_expiry_idx
+      ON password_reset_tokens(expires_at)
+      WHERE used_at IS NULL;
 
     CREATE TABLE IF NOT EXISTS admin_accounts (
       id SERIAL PRIMARY KEY,
@@ -1078,6 +1119,7 @@ const authenticateToken = async (
           u.role,
           u.is_active,
           u.must_change_password,
+          u.token_version,
           aa.id AS admin_account_id,
           aa.admin_role AS admin_account_role,
           aa.is_active AS admin_account_active
@@ -1101,6 +1143,14 @@ const authenticateToken = async (
 
     const user =
       userResult.rows[0];
+
+    if (Number(decoded.tokenVersion ?? 0) !== Number(user.token_version ?? 0)) {
+      return res.status(401).json({
+        success: false,
+        code: 'SESSION_REVOKED',
+        message: 'Your session is no longer valid. Please log in again.'
+      });
+    }
 
     if (!user.is_active) {
       return res.status(403).json({
@@ -1155,15 +1205,24 @@ const authenticateToken = async (
     next();
 
   } catch (error) {
+    // Only JWT validation failures are authentication failures. A database
+    // outage must not invalidate a customer's session or be reported as 401.
+    if (
+      error instanceof jwt.JsonWebTokenError ||
+      error instanceof jwt.TokenExpiredError ||
+      error instanceof jwt.NotBeforeError
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: 'Unauthorized access: Invalid or expired session.'
+      });
+    }
 
-    console.error(
-      'Authentication error:',
-      error.message
-    );
-
-    return res.status(401).json({
-      message:
-        'Unauthorized access: Invalid or expired session.'
+    console.error('[AUTH-SERVICE-ERROR]', error.message);
+    return res.status(503).json({
+      success: false,
+      code: 'AUTH_SERVICE_UNAVAILABLE',
+      message: 'Authentication is temporarily unavailable. Please try again.'
     });
   }
 };
@@ -1202,7 +1261,8 @@ app.post('/api/login', loginLimiter, async (req, res) => {
           password,
           role,
           is_active,
-          must_change_password
+          must_change_password,
+          token_version
         FROM users
         WHERE LOWER(email) = LOWER($1)
         LIMIT 1
@@ -1246,6 +1306,7 @@ app.post('/api/login', loginLimiter, async (req, res) => {
           id: user.id,
           email: user.email,
           role: user.role,
+          tokenVersion: Number(user.token_version || 0),
           pwdChangeOnly: user.must_change_password === true
         },
         JWT_SECRET,
@@ -1285,13 +1346,7 @@ app.post('/api/login', loginLimiter, async (req, res) => {
 // ==========================================
 
 app.post('/api/register', registerLimiter, async (req, res) => {
-
-  const {
-    name,
-    email,
-    password,
-    phone = ''
-  } = req.body;
+  const { name, email, password, phone = '' } = req.body || {};
 
   if (
     typeof name !== 'string' || !name.trim() ||
@@ -1299,141 +1354,116 @@ app.post('/api/register', registerLimiter, async (req, res) => {
     typeof password !== 'string' || !password
   ) {
     return res.status(422).json({
+      success: false,
       message: 'Name, email and password are required.'
     });
   }
 
-  if (password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+  if (password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
     return res.status(422).json({
-      message: 'Password must be at least 8 characters and no more than 72 UTF-8 bytes.'
+      success: false,
+      message: 'Password must be at least 12 characters and no more than 72 UTF-8 bytes.'
     });
   }
 
-  if (name.trim().length > 255 || email.trim().length > 254 || String(phone || '').trim().length > 50) {
-    return res.status(422).json({ message: 'One or more registration fields exceed the allowed length.' });
+  if (
+    name.trim().length > 255 ||
+    email.trim().length > 254 ||
+    typeof phone !== 'string' ||
+    phone.trim().length > 50
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'One or more registration fields are invalid or exceed the allowed length.'
+    });
   }
 
-  const normalizedEmail =
-    email.trim().toLowerCase();
+  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedPhone = phone.trim() || null;
+  let hashedPassword;
+  let client;
+  let transactionStarted = false;
 
   try {
+    hashedPassword = await bcrypt.hash(password, 12);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
 
-    const existing =
-      await pool.query(
-        `
-        SELECT id
-        FROM users
-        WHERE LOWER(email) = LOWER($1)
-        LIMIT 1
-        `,
-        [normalizedEmail]
-      );
+    const existing = await client.query(
+      `SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1 FOR UPDATE`,
+      [normalizedEmail]
+    );
 
     if (existing.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
       return res.status(409).json({
-        message:
-          'An account with this email already exists.'
+        success: false,
+        message: 'An account with this email already exists.'
       });
     }
 
-    // Public self-registration always creates a customer account. Rider and seller roles are granted only through approved workflows.
-    const normalizedRole = 'customer';
+    // Public self-registration always creates a customer account.
+    const result = await client.query(
+      `INSERT INTO users (name, email, phone, password, role, is_active)
+       VALUES ($1, $2, $3, $4, 'customer', true)
+       RETURNING id, name, email, phone, role, is_active, created_at, token_version`,
+      [name.trim(), normalizedEmail, normalizedPhone, hashedPassword]
+    );
 
-    const hashedPassword =
-      await bcrypt.hash(
-        password,
-        12
-      );
+    const user = result.rows[0];
 
-    const result =
-      await pool.query(
-        `
-        INSERT INTO users (
-          name,
-          email,
-          phone,
-          password,
-          role,
-          is_active
-        )
-        VALUES (
-          $1,
-          $2,
-          $3,
-          $4,
-          $5,
-          true
-        )
-        RETURNING
-          id,
-          name,
-          email,
-          phone,
-          role,
-          is_active,
-          created_at
-        `,
-        [
-          name.trim(),
-          normalizedEmail,
-          String(phone || '').trim() || null,
-          hashedPassword,
-          normalizedRole
-        ]
-      );
-
-    const user =
-      result.rows[0];
-
-    // Create wallet automatically for every customer.
-    await pool.query(
-      `
-      INSERT INTO wallets (
-        user_id,
-        balance
-      )
-      VALUES ($1, 0.00)
-      ON CONFLICT (user_id)
-      DO NOTHING
-      `,
+    // User and wallet are committed together; never leave a registered
+    // customer without the wallet required by the customer experience.
+    await client.query(
+      `INSERT INTO wallets (user_id, balance)
+       VALUES ($1, 0.00)
+       ON CONFLICT (user_id) DO NOTHING`,
       [user.id]
     );
 
-    const token =
-      jwt.sign(
-        {
-          id: user.id,
-          email: user.email,
-          role: user.role
-        },
-        JWT_SECRET,
-        {
-          expiresIn: '7d'
-        }
-      );
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role,
+        tokenVersion: Number(user.token_version || 0)
+      },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
 
     return res.status(201).json({
       success: true,
-      message:
-        'Registration successful.',
+      message: 'Registration successful.',
       token,
       user
     });
-
   } catch (error) {
+    if (client && transactionStarted) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
 
-    console.error(
-      'Registration error:',
-      error
-    );
+    if (error.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        message: 'An account with this email already exists.'
+      });
+    }
 
+    console.error('[REGISTRATION-ERROR]', error.message);
     return res.status(500).json({
-      message:
-        'Unable to complete registration right now.'
+      success: false,
+      message: 'Unable to complete registration right now.'
     });
+  } finally {
+    if (client) client.release();
   }
 });
-
 // Public ride tracking uses an unguessable, per-ride capability token.
 // It returns only the minimum trip data needed by the public tracking page.
 app.get('/api/public/rides/:trackingToken', async (req, res) => {
@@ -1507,6 +1537,455 @@ app.get('/api/public/rides/:trackingToken', async (req, res) => {
   }
 });
 
+
+// ==========================================
+// PASSWORD RECOVERY
+// ==========================================
+
+// Request a password reset email.
+app.post(
+  '/api/auth/forgot-password',
+  forgotPasswordLimiter,
+  async (req, res) => {
+    const email =
+      typeof req.body?.email === 'string'
+        ? req.body.email.trim().toLowerCase()
+        : '';
+
+    if (
+      !email ||
+      email.length > 254 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    ) {
+      return res.status(422).json({
+        success: false,
+        message: 'Enter a valid email address.'
+      });
+    }
+
+    const resendApiKey = process.env.RESEND_API_KEY;
+    const emailFrom = process.env.FAGA_EMAIL_FROM;
+    const resetBaseUrl =
+      process.env.FAGA_APP_RESET_URL ||
+      'faga://reset-password';
+
+    // Check global configuration before looking up the account.
+    // This avoids different responses for existing and unknown accounts
+    // when the email provider has not been configured.
+    if (!resendApiKey || !emailFrom) {
+      console.error(
+        'Password recovery email is not configured. Required environment variables are missing.'
+      );
+
+      return res.status(503).json({
+        success: false,
+        message: 'Password recovery is temporarily unavailable. Please try again later.'
+      });
+    }
+
+    try {
+      const userResult = await pool.query(
+        `
+        SELECT id, email, name
+        FROM users
+        WHERE LOWER(email) = LOWER($1)
+          AND is_active = true
+        LIMIT 1
+        `,
+        [email]
+      );
+
+      // Do not disclose whether an account exists.
+      if (!userResult.rows.length) {
+        return res.json({
+          success: true,
+          message: 'If an account exists for that email, a password reset link will be sent.'
+        });
+      }
+
+      const user = userResult.rows[0];
+
+      // Opaque random token. Only its SHA-256 hash is stored.
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = crypto
+        .createHash('sha256')
+        .update(rawToken, 'utf8')
+        .digest('hex');
+
+      // Serialize reset-link issuance per account. Invalidating old links and
+      // inserting the new one must commit as a single database transaction.
+      const resetClient = await pool.connect();
+      let resetTransactionStarted = false;
+      try {
+        await resetClient.query('BEGIN');
+        resetTransactionStarted = true;
+
+        const lockedUser = await resetClient.query(
+          `SELECT id FROM users WHERE id = $1 AND is_active = true FOR UPDATE`,
+          [user.id]
+        );
+        if (!lockedUser.rows.length) {
+          await resetClient.query('ROLLBACK');
+          resetTransactionStarted = false;
+          return res.json({
+            success: true,
+            message: 'If an account exists for that email, a password reset link will be sent.'
+          });
+        }
+
+        await resetClient.query(
+          `UPDATE password_reset_tokens
+           SET used_at = CURRENT_TIMESTAMP
+           WHERE user_id = $1 AND used_at IS NULL`,
+          [user.id]
+        );
+
+        await resetClient.query(
+          `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+           VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '30 minutes')`,
+          [user.id, tokenHash]
+        );
+
+        await resetClient.query('COMMIT');
+        resetTransactionStarted = false;
+      } catch (error) {
+        if (resetTransactionStarted) {
+          await resetClient.query('ROLLBACK').catch(() => {});
+        }
+        throw error;
+      } finally {
+        resetClient.release();
+      }
+
+      const separator = resetBaseUrl.includes('?') ? '&' : '?';
+      const resetUrl =
+        `${resetBaseUrl}${separator}token=${encodeURIComponent(rawToken)}`;
+
+      const emailPayload = {
+        from: emailFrom,
+        to: [user.email],
+        subject: 'Reset your FAGA password',
+        html: `
+          <div style="font-family:Arial,sans-serif;line-height:1.6;color:#172033">
+            <h2>Reset your FAGA password</h2>
+            <p>Hello ${String(user.name || 'Customer').replace(/[<>&"']/g, '')},</p>
+            <p>We received a request to reset your FAGA account password.</p>
+            <p>
+              <a href="${resetUrl}"
+                 style="display:inline-block;padding:12px 20px;background:#f47b20;color:#ffffff;text-decoration:none;border-radius:6px">
+                Reset password
+              </a>
+            </p>
+            <p>This link expires in 30 minutes and can only be used once.</p>
+            <p>If you did not request this, you can ignore this email.</p>
+            <p>FAGA Support</p>
+          </div>
+        `
+      };
+
+      let emailResponse;
+
+      try {
+        emailResponse = await fetch(
+          'https://api.resend.com/emails',
+          {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${resendApiKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(emailPayload),
+            signal: AbortSignal.timeout(15000)
+          }
+        );
+      } catch (deliveryError) {
+        console.error(
+          'Resend password recovery network delivery failed:',
+          deliveryError.message
+        );
+
+        try {
+          await pool.query(
+            `
+            UPDATE password_reset_tokens
+            SET used_at = CURRENT_TIMESTAMP
+            WHERE token_hash = $1
+              AND used_at IS NULL
+            `,
+            [tokenHash]
+          );
+        } catch (cleanupError) {
+          console.error(
+            'Password recovery token cleanup failed after email delivery error:',
+            cleanupError.message
+          );
+        }
+
+        return res.json({
+          success: true,
+          message: 'If an account exists for that email, a password reset link will be sent.'
+        });
+      }
+
+      if (!emailResponse.ok) {
+        const providerMessage =
+          await emailResponse.text().catch(() => '');
+
+        // Do not log the reset URL or raw token.
+        console.error(
+          'Resend password recovery delivery failed:',
+          emailResponse.status,
+          providerMessage.slice(0, 500)
+        );
+
+        await pool.query(
+          `
+          UPDATE password_reset_tokens
+          SET used_at = CURRENT_TIMESTAMP
+          WHERE token_hash = $1
+            AND used_at IS NULL
+          `,
+          [tokenHash]
+        );
+
+        // Keep the public response identical for known and unknown accounts.
+        // Delivery failures are recorded server-side; never expose account existence.
+        return res.json({
+          success: true,
+          message: 'If an account exists for that email, a password reset link will be sent.'
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: 'If an account exists for that email, a password reset link will be sent.'
+      });
+
+    } catch (error) {
+      console.error(
+        'Forgot password request failed:',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to process your password recovery request right now.'
+      });
+    }
+  }
+);
+
+
+// Complete a password reset using the emailed token.
+app.post(
+  '/api/auth/reset-password',
+  resetPasswordLimiter,
+  async (req, res) => {
+    const token =
+      typeof req.body?.token === 'string'
+        ? req.body.token.trim()
+        : '';
+
+    const newPassword =
+      typeof req.body?.newPassword === 'string'
+        ? req.body.newPassword
+        : '';
+
+    if (!/^[a-f0-9]{64}$/i.test(token)) {
+      return res.status(422).json({
+        success: false,
+        message: 'The password reset link is invalid or has expired.'
+      });
+    }
+
+    if (
+      newPassword.length < 12 ||
+      Buffer.byteLength(newPassword, 'utf8') > 72
+    ) {
+      return res.status(422).json({
+        success: false,
+        message: 'Your new password must be at least 12 characters and no more than 72 UTF-8 bytes.'
+      });
+    }
+
+    const tokenHash = crypto
+      .createHash('sha256')
+      .update(token, 'utf8')
+      .digest('hex');
+
+    let client;
+    let transactionStarted = false;
+
+    try {
+      client = await pool.connect();
+
+      await client.query('BEGIN');
+      transactionStarted = true;
+
+      const tokenResult = await client.query(
+        `
+        SELECT
+          id,
+          user_id,
+          expires_at,
+          used_at
+        FROM password_reset_tokens
+        WHERE token_hash = $1
+        `,
+        [tokenHash]
+      );
+
+      if (!tokenResult.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const resetRecord = tokenResult.rows[0];
+
+      if (
+        resetRecord.used_at ||
+        new Date(resetRecord.expires_at).getTime() <= Date.now()
+      ) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const userResult = await client.query(
+        `
+        SELECT id, password
+        FROM users
+        WHERE id = $1
+          AND is_active = true
+        FOR UPDATE
+        `,
+        [resetRecord.user_id]
+      );
+
+      if (!userResult.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const user = userResult.rows[0];
+
+      // Re-lock and revalidate the reset token only after acquiring the user
+      // lock. This serializes concurrent reset links for the same account.
+      const lockedTokenResult = await client.query(
+        `SELECT id, expires_at, used_at
+         FROM password_reset_tokens
+         WHERE id = $1 AND user_id = $2
+         FOR UPDATE`,
+        [resetRecord.id, user.id]
+      );
+      const lockedToken = lockedTokenResult.rows[0];
+
+      if (
+        !lockedToken ||
+        lockedToken.used_at ||
+        new Date(lockedToken.expires_at).getTime() <= Date.now()
+      ) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const samePassword = await bcrypt.compare(
+        newPassword,
+        user.password
+      );
+
+      if (samePassword) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(422).json({
+          success: false,
+          message: 'Your new password must be different from your current password.'
+        });
+      }
+
+      const hashedPassword = await bcrypt.hash(
+        newPassword,
+        12
+      );
+
+      const updateResult = await client.query(
+        `
+        UPDATE users
+        SET
+          password = $1,
+          must_change_password = false,
+          token_version = COALESCE(token_version, 0) + 1,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+          AND is_active = true
+        `,
+        [hashedPassword, user.id]
+      );
+
+      if (updateResult.rowCount !== 1) {
+        throw new Error('Password reset update did not affect exactly one user.');
+      }
+
+      // Consume all outstanding reset links for this account.
+      await client.query(
+        `
+        UPDATE password_reset_tokens
+        SET used_at = CURRENT_TIMESTAMP
+        WHERE user_id = $1
+          AND used_at IS NULL
+        `,
+        [user.id]
+      );
+
+      await client.query('COMMIT');
+      transactionStarted = false;
+
+      return res.json({
+        success: true,
+        message: 'Your password has been reset successfully. Please log in with your new password.'
+      });
+
+    } catch (error) {
+      if (client && transactionStarted) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error(
+        'Password reset failed:',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to reset your password right now. Please try again.'
+      });
+
+    } finally {
+      if (client) {
+        client.release();
+      }
+    }
+  }
+);
 // ==========================================
 // AUTHENTICATED API AREA
 // ==========================================
@@ -1613,6 +2092,7 @@ app.post('/api/auth/change-password', async (req, res) => {
       SET
         password = $1,
         must_change_password = false,
+        token_version = COALESCE(token_version, 0) + 1,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = $2
         AND is_active = true

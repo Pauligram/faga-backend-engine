@@ -1719,18 +1719,49 @@ app.post(
         `
       };
 
-      const emailResponse = await fetch(
-        'https://api.resend.com/emails',
-        {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${resendApiKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(emailPayload),
-          signal: AbortSignal.timeout(15000)
+      let emailResponse;
+
+      try {
+        emailResponse = await fetch(
+          'https://api.resend.com/emails',
+          {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${resendApiKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(emailPayload),
+            signal: AbortSignal.timeout(15000)
+          }
+        );
+      } catch (deliveryError) {
+        console.error(
+          'Resend password recovery network delivery failed:',
+          deliveryError.message
+        );
+
+        try {
+          await pool.query(
+            `
+            UPDATE password_reset_tokens
+            SET used_at = CURRENT_TIMESTAMP
+            WHERE token_hash = $1
+              AND used_at IS NULL
+            `,
+            [tokenHash]
+          );
+        } catch (cleanupError) {
+          console.error(
+            'Password recovery token cleanup failed after email delivery error:',
+            cleanupError.message
+          );
         }
-      );
+
+        return res.json({
+          success: true,
+          message: 'If an account exists for that email, a password reset link will be sent.'
+        });
+      }
 
       if (!emailResponse.ok) {
         const providerMessage =

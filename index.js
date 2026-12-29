@@ -119,6 +119,28 @@ const registerLimiter = rateLimit({
   }
 });
 
+const forgotPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many password recovery requests. Please try again later.'
+  }
+});
+
+const resetPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many password reset attempts. Please try again later.'
+  }
+});
+
 // ==========================================
 // HEALTH CHECK
 // ==========================================
@@ -267,6 +289,25 @@ const initDatabase = async () => {
 
     ALTER TABLE users
       ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id BIGSERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash CHAR(64) NOT NULL UNIQUE,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS password_reset_tokens_user_idx
+      ON password_reset_tokens(user_id);
+
+    CREATE INDEX IF NOT EXISTS password_reset_tokens_expiry_idx
+      ON password_reset_tokens(expires_at)
+      WHERE used_at IS NULL;
 
     CREATE TABLE IF NOT EXISTS admin_accounts (
       id SERIAL PRIMARY KEY,
@@ -461,6 +502,15 @@ const initDatabase = async () => {
       ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(12,2) NOT NULL DEFAULT 0.00,
       ADD COLUMN IF NOT EXISTS distance_km NUMERIC(10,2);
 
+    ALTER TABLE marketplace_orders
+      ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128),
+      ADD COLUMN IF NOT EXISTS request_fingerprint VARCHAR(64);
+
+    CREATE UNIQUE INDEX IF NOT EXISTS
+      marketplace_orders_customer_idempotency_key_unique_idx
+    ON marketplace_orders(customer_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
     CREATE TABLE IF NOT EXISTS marketplace_order_escrows (
       id BIGSERIAL PRIMARY KEY,
       order_id INT NOT NULL UNIQUE
@@ -494,6 +544,33 @@ const initDatabase = async () => {
       unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0)
     );
 
+    CREATE TABLE IF NOT EXISTS marketplace_stock_reservations (
+      id BIGSERIAL PRIMARY KEY,
+      order_id INT NOT NULL
+        REFERENCES marketplace_orders(id) ON DELETE CASCADE,
+      product_id INT NOT NULL
+        REFERENCES marketplace_products(id) ON DELETE RESTRICT,
+      quantity INT NOT NULL CHECK (quantity > 0),
+      status VARCHAR(20) NOT NULL DEFAULT 'RESERVED'
+        CHECK (status IN ('RESERVED', 'COMMITTED', 'RELEASED')),
+      expires_at TIMESTAMP NOT NULL,
+      committed_at TIMESTAMP,
+      released_at TIMESTAMP,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (order_id, product_id),
+      CHECK (
+        (status = 'RESERVED' AND committed_at IS NULL AND released_at IS NULL)
+        OR
+        (status = 'COMMITTED' AND committed_at IS NOT NULL AND released_at IS NULL)
+        OR
+        (status = 'RELEASED' AND released_at IS NOT NULL)
+      )
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_marketplace_stock_reservations_expiry
+      ON marketplace_stock_reservations (expires_at)
+      WHERE status = 'RESERVED';
     CREATE TABLE IF NOT EXISTS artisan_profiles (
       id SERIAL PRIMARY KEY,
       user_id INT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1078,6 +1155,7 @@ const authenticateToken = async (
           u.role,
           u.is_active,
           u.must_change_password,
+          u.token_version,
           aa.id AS admin_account_id,
           aa.admin_role AS admin_account_role,
           aa.is_active AS admin_account_active
@@ -1101,6 +1179,14 @@ const authenticateToken = async (
 
     const user =
       userResult.rows[0];
+
+    if (Number(decoded.tokenVersion ?? 0) !== Number(user.token_version ?? 0)) {
+      return res.status(401).json({
+        success: false,
+        code: 'SESSION_REVOKED',
+        message: 'Your session is no longer valid. Please log in again.'
+      });
+    }
 
     if (!user.is_active) {
       return res.status(403).json({
@@ -1155,15 +1241,24 @@ const authenticateToken = async (
     next();
 
   } catch (error) {
+    // Only JWT validation failures are authentication failures. A database
+    // outage must not invalidate a customer's session or be reported as 401.
+    if (
+      error instanceof jwt.JsonWebTokenError ||
+      error instanceof jwt.TokenExpiredError ||
+      error instanceof jwt.NotBeforeError
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: 'Unauthorized access: Invalid or expired session.'
+      });
+    }
 
-    console.error(
-      'Authentication error:',
-      error.message
-    );
-
-    return res.status(401).json({
-      message:
-        'Unauthorized access: Invalid or expired session.'
+    console.error('[AUTH-SERVICE-ERROR]', error.message);
+    return res.status(503).json({
+      success: false,
+      code: 'AUTH_SERVICE_UNAVAILABLE',
+      message: 'Authentication is temporarily unavailable. Please try again.'
     });
   }
 };
@@ -1202,7 +1297,8 @@ app.post('/api/login', loginLimiter, async (req, res) => {
           password,
           role,
           is_active,
-          must_change_password
+          must_change_password,
+          token_version
         FROM users
         WHERE LOWER(email) = LOWER($1)
         LIMIT 1
@@ -1246,6 +1342,7 @@ app.post('/api/login', loginLimiter, async (req, res) => {
           id: user.id,
           email: user.email,
           role: user.role,
+          tokenVersion: Number(user.token_version || 0),
           pwdChangeOnly: user.must_change_password === true
         },
         JWT_SECRET,
@@ -1285,13 +1382,7 @@ app.post('/api/login', loginLimiter, async (req, res) => {
 // ==========================================
 
 app.post('/api/register', registerLimiter, async (req, res) => {
-
-  const {
-    name,
-    email,
-    password,
-    phone = ''
-  } = req.body;
+  const { name, email, password, phone = '' } = req.body || {};
 
   if (
     typeof name !== 'string' || !name.trim() ||
@@ -1299,141 +1390,116 @@ app.post('/api/register', registerLimiter, async (req, res) => {
     typeof password !== 'string' || !password
   ) {
     return res.status(422).json({
+      success: false,
       message: 'Name, email and password are required.'
     });
   }
 
-  if (password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+  if (password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
     return res.status(422).json({
-      message: 'Password must be at least 8 characters and no more than 72 UTF-8 bytes.'
+      success: false,
+      message: 'Password must be at least 12 characters and no more than 72 UTF-8 bytes.'
     });
   }
 
-  if (name.trim().length > 255 || email.trim().length > 254 || String(phone || '').trim().length > 50) {
-    return res.status(422).json({ message: 'One or more registration fields exceed the allowed length.' });
+  if (
+    name.trim().length > 255 ||
+    email.trim().length > 254 ||
+    typeof phone !== 'string' ||
+    phone.trim().length > 50
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'One or more registration fields are invalid or exceed the allowed length.'
+    });
   }
 
-  const normalizedEmail =
-    email.trim().toLowerCase();
+  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedPhone = phone.trim() || null;
+  let hashedPassword;
+  let client;
+  let transactionStarted = false;
 
   try {
+    hashedPassword = await bcrypt.hash(password, 12);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
 
-    const existing =
-      await pool.query(
-        `
-        SELECT id
-        FROM users
-        WHERE LOWER(email) = LOWER($1)
-        LIMIT 1
-        `,
-        [normalizedEmail]
-      );
+    const existing = await client.query(
+      `SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1 FOR UPDATE`,
+      [normalizedEmail]
+    );
 
     if (existing.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
       return res.status(409).json({
-        message:
-          'An account with this email already exists.'
+        success: false,
+        message: 'An account with this email already exists.'
       });
     }
 
-    // Public self-registration always creates a customer account. Rider and seller roles are granted only through approved workflows.
-    const normalizedRole = 'customer';
+    // Public self-registration always creates a customer account.
+    const result = await client.query(
+      `INSERT INTO users (name, email, phone, password, role, is_active)
+       VALUES ($1, $2, $3, $4, 'customer', true)
+       RETURNING id, name, email, phone, role, is_active, created_at, token_version`,
+      [name.trim(), normalizedEmail, normalizedPhone, hashedPassword]
+    );
 
-    const hashedPassword =
-      await bcrypt.hash(
-        password,
-        12
-      );
+    const user = result.rows[0];
 
-    const result =
-      await pool.query(
-        `
-        INSERT INTO users (
-          name,
-          email,
-          phone,
-          password,
-          role,
-          is_active
-        )
-        VALUES (
-          $1,
-          $2,
-          $3,
-          $4,
-          $5,
-          true
-        )
-        RETURNING
-          id,
-          name,
-          email,
-          phone,
-          role,
-          is_active,
-          created_at
-        `,
-        [
-          name.trim(),
-          normalizedEmail,
-          String(phone || '').trim() || null,
-          hashedPassword,
-          normalizedRole
-        ]
-      );
-
-    const user =
-      result.rows[0];
-
-    // Create wallet automatically for every customer.
-    await pool.query(
-      `
-      INSERT INTO wallets (
-        user_id,
-        balance
-      )
-      VALUES ($1, 0.00)
-      ON CONFLICT (user_id)
-      DO NOTHING
-      `,
+    // User and wallet are committed together; never leave a registered
+    // customer without the wallet required by the customer experience.
+    await client.query(
+      `INSERT INTO wallets (user_id, balance)
+       VALUES ($1, 0.00)
+       ON CONFLICT (user_id) DO NOTHING`,
       [user.id]
     );
 
-    const token =
-      jwt.sign(
-        {
-          id: user.id,
-          email: user.email,
-          role: user.role
-        },
-        JWT_SECRET,
-        {
-          expiresIn: '7d'
-        }
-      );
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role,
+        tokenVersion: Number(user.token_version || 0)
+      },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
 
     return res.status(201).json({
       success: true,
-      message:
-        'Registration successful.',
+      message: 'Registration successful.',
       token,
       user
     });
-
   } catch (error) {
+    if (client && transactionStarted) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
 
-    console.error(
-      'Registration error:',
-      error
-    );
+    if (error.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        message: 'An account with this email already exists.'
+      });
+    }
 
+    console.error('[REGISTRATION-ERROR]', error.message);
     return res.status(500).json({
-      message:
-        'Unable to complete registration right now.'
+      success: false,
+      message: 'Unable to complete registration right now.'
     });
+  } finally {
+    if (client) client.release();
   }
 });
-
 // Public ride tracking uses an unguessable, per-ride capability token.
 // It returns only the minimum trip data needed by the public tracking page.
 app.get('/api/public/rides/:trackingToken', async (req, res) => {
@@ -1507,6 +1573,424 @@ app.get('/api/public/rides/:trackingToken', async (req, res) => {
   }
 });
 
+
+// ==========================================
+// PASSWORD RECOVERY
+// ==========================================
+
+// Request a password reset email.
+app.post(
+  '/api/auth/forgot-password',
+  forgotPasswordLimiter,
+  async (req, res) => {
+    const email =
+      typeof req.body?.email === 'string'
+        ? req.body.email.trim().toLowerCase()
+        : '';
+
+    if (
+      !email ||
+      email.length > 254 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    ) {
+      return res.status(422).json({
+        success: false,
+        message: 'Enter a valid email address.'
+      });
+    }
+
+    const resendApiKey = process.env.RESEND_API_KEY;
+    const emailFrom = process.env.FAGA_EMAIL_FROM;
+    const resetBaseUrl =
+      process.env.FAGA_APP_RESET_URL ||
+      'faga://reset-password';
+
+    // Check global configuration before looking up the account.
+    // This avoids different responses for existing and unknown accounts
+    // when the email provider has not been configured.
+    if (!resendApiKey || !emailFrom) {
+      console.error(
+        'Password recovery email is not configured. Required environment variables are missing.'
+      );
+
+      return res.status(503).json({
+        success: false,
+        message: 'Password recovery is temporarily unavailable. Please try again later.'
+      });
+    }
+
+    try {
+      const userResult = await pool.query(
+        `
+        SELECT id, email, name
+        FROM users
+        WHERE LOWER(email) = LOWER($1)
+          AND is_active = true
+        LIMIT 1
+        `,
+        [email]
+      );
+
+      // Do not disclose whether an account exists.
+      if (!userResult.rows.length) {
+        return res.json({
+          success: true,
+          message: 'If an account exists for that email, a password reset link will be sent.'
+        });
+      }
+
+      const user = userResult.rows[0];
+
+      // Opaque random token. Only its SHA-256 hash is stored.
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = crypto
+        .createHash('sha256')
+        .update(rawToken, 'utf8')
+        .digest('hex');
+
+      // Serialize reset-link issuance per account. Invalidating old links and
+      // inserting the new one must commit as a single database transaction.
+      const resetClient = await pool.connect();
+      let resetTransactionStarted = false;
+      try {
+        await resetClient.query('BEGIN');
+        resetTransactionStarted = true;
+
+        const lockedUser = await resetClient.query(
+          `SELECT id FROM users WHERE id = $1 AND is_active = true FOR UPDATE`,
+          [user.id]
+        );
+        if (!lockedUser.rows.length) {
+          await resetClient.query('ROLLBACK');
+          resetTransactionStarted = false;
+          return res.json({
+            success: true,
+            message: 'If an account exists for that email, a password reset link will be sent.'
+          });
+        }
+
+        await resetClient.query(
+          `UPDATE password_reset_tokens
+           SET used_at = CURRENT_TIMESTAMP
+           WHERE user_id = $1 AND used_at IS NULL`,
+          [user.id]
+        );
+
+        await resetClient.query(
+          `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+           VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '30 minutes')`,
+          [user.id, tokenHash]
+        );
+
+        await resetClient.query('COMMIT');
+        resetTransactionStarted = false;
+      } catch (error) {
+        if (resetTransactionStarted) {
+          await resetClient.query('ROLLBACK').catch(() => {});
+        }
+        throw error;
+      } finally {
+        resetClient.release();
+      }
+
+      const separator = resetBaseUrl.includes('?') ? '&' : '?';
+      const resetUrl =
+        `${resetBaseUrl}${separator}token=${encodeURIComponent(rawToken)}`;
+
+      const emailPayload = {
+        from: emailFrom,
+        to: [user.email],
+        subject: 'Reset your FAGA password',
+        html: `
+          <div style="font-family:Arial,sans-serif;line-height:1.6;color:#172033">
+            <h2>Reset your FAGA password</h2>
+            <p>Hello ${String(user.name || 'Customer').replace(/[<>&"']/g, '')},</p>
+            <p>We received a request to reset your FAGA account password.</p>
+            <p>
+              <a href="${resetUrl}"
+                 style="display:inline-block;padding:12px 20px;background:#f47b20;color:#ffffff;text-decoration:none;border-radius:6px">
+                Reset password
+              </a>
+            </p>
+            <p>This link expires in 30 minutes and can only be used once.</p>
+            <p>If you did not request this, you can ignore this email.</p>
+            <p>FAGA Support</p>
+          </div>
+        `
+      };
+
+      const emailResponse = await fetch(
+        'https://api.resend.com/emails',
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${resendApiKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(emailPayload),
+          signal: AbortSignal.timeout(15000)
+        }
+      );
+
+      if (!emailResponse.ok) {
+        const providerMessage =
+          await emailResponse.text().catch(() => '');
+
+        // Do not log the reset URL or raw token.
+        console.error(
+          'Resend password recovery delivery failed:',
+          emailResponse.status,
+          providerMessage.slice(0, 500)
+        );
+
+        await pool.query(
+          `
+          UPDATE password_reset_tokens
+          SET used_at = CURRENT_TIMESTAMP
+          WHERE token_hash = $1
+            AND used_at IS NULL
+          `,
+          [tokenHash]
+        );
+
+        // Keep the public response identical for known and unknown accounts.
+        // Delivery failures are recorded server-side; never expose account existence.
+        return res.json({
+          success: true,
+          message: 'If an account exists for that email, a password reset link will be sent.'
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: 'If an account exists for that email, a password reset link will be sent.'
+      });
+
+    } catch (error) {
+      console.error(
+        'Forgot password request failed:',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to process your password recovery request right now.'
+      });
+    }
+  }
+);
+
+
+// Complete a password reset using the emailed token.
+app.post(
+  '/api/auth/reset-password',
+  resetPasswordLimiter,
+  async (req, res) => {
+    const token =
+      typeof req.body?.token === 'string'
+        ? req.body.token.trim()
+        : '';
+
+    const newPassword =
+      typeof req.body?.newPassword === 'string'
+        ? req.body.newPassword
+        : '';
+
+    if (!/^[a-f0-9]{64}$/i.test(token)) {
+      return res.status(422).json({
+        success: false,
+        message: 'The password reset link is invalid or has expired.'
+      });
+    }
+
+    if (
+      newPassword.length < 12 ||
+      Buffer.byteLength(newPassword, 'utf8') > 72
+    ) {
+      return res.status(422).json({
+        success: false,
+        message: 'Your new password must be at least 12 characters and no more than 72 UTF-8 bytes.'
+      });
+    }
+
+    const tokenHash = crypto
+      .createHash('sha256')
+      .update(token, 'utf8')
+      .digest('hex');
+
+    let client;
+    let transactionStarted = false;
+
+    try {
+      client = await pool.connect();
+
+      await client.query('BEGIN');
+      transactionStarted = true;
+
+      const tokenResult = await client.query(
+        `
+        SELECT
+          id,
+          user_id,
+          expires_at,
+          used_at
+        FROM password_reset_tokens
+        WHERE token_hash = $1
+        `,
+        [tokenHash]
+      );
+
+      if (!tokenResult.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const resetRecord = tokenResult.rows[0];
+
+      if (
+        resetRecord.used_at ||
+        new Date(resetRecord.expires_at).getTime() <= Date.now()
+      ) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const userResult = await client.query(
+        `
+        SELECT id, password
+        FROM users
+        WHERE id = $1
+          AND is_active = true
+        FOR UPDATE
+        `,
+        [resetRecord.user_id]
+      );
+
+      if (!userResult.rows.length) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const user = userResult.rows[0];
+
+      // Re-lock and revalidate the reset token only after acquiring the user
+      // lock. This serializes concurrent reset links for the same account.
+      const lockedTokenResult = await client.query(
+        `SELECT id, expires_at, used_at
+         FROM password_reset_tokens
+         WHERE id = $1 AND user_id = $2
+         FOR UPDATE`,
+        [resetRecord.id, user.id]
+      );
+      const lockedToken = lockedTokenResult.rows[0];
+
+      if (
+        !lockedToken ||
+        lockedToken.used_at ||
+        new Date(lockedToken.expires_at).getTime() <= Date.now()
+      ) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+        return res.status(400).json({
+          success: false,
+          message: 'The password reset link is invalid or has expired.'
+        });
+      }
+
+      const samePassword = await bcrypt.compare(
+        newPassword,
+        user.password
+      );
+
+      if (samePassword) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return res.status(422).json({
+          success: false,
+          message: 'Your new password must be different from your current password.'
+        });
+      }
+
+      const hashedPassword = await bcrypt.hash(
+        newPassword,
+        12
+      );
+
+      const updateResult = await client.query(
+        `
+        UPDATE users
+        SET
+          password = $1,
+          must_change_password = false,
+          token_version = COALESCE(token_version, 0) + 1,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+          AND is_active = true
+        `,
+        [hashedPassword, user.id]
+      );
+
+      if (updateResult.rowCount !== 1) {
+        throw new Error('Password reset update did not affect exactly one user.');
+      }
+
+      // Consume all outstanding reset links for this account.
+      await client.query(
+        `
+        UPDATE password_reset_tokens
+        SET used_at = CURRENT_TIMESTAMP
+        WHERE user_id = $1
+          AND used_at IS NULL
+        `,
+        [user.id]
+      );
+
+      await client.query('COMMIT');
+      transactionStarted = false;
+
+      return res.json({
+        success: true,
+        message: 'Your password has been reset successfully. Please log in with your new password.'
+      });
+
+    } catch (error) {
+      if (client && transactionStarted) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      console.error(
+        'Password reset failed:',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to reset your password right now. Please try again.'
+      });
+
+    } finally {
+      if (client) {
+        client.release();
+      }
+    }
+  }
+);
 // ==========================================
 // AUTHENTICATED API AREA
 // ==========================================
@@ -1574,15 +2058,6 @@ app.post('/api/auth/change-password', async (req, res) => {
 
     const user = result.rows[0];
 
-    if (user.must_change_password !== true) {
-      await client.query('ROLLBACK');
-      transactionStarted = false;
-
-      return res.status(409).json({
-        success: false,
-        message: 'No temporary password change is pending. Please log in again.'
-      });
-    }
 
     const currentPasswordMatches = await bcrypt.compare(
       currentPassword,
@@ -1622,9 +2097,10 @@ app.post('/api/auth/change-password', async (req, res) => {
       SET
         password = $1,
         must_change_password = false,
+        token_version = COALESCE(token_version, 0) + 1,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = $2
-        AND must_change_password = true
+        AND is_active = true
       `,
       [hashedPassword, req.user.id]
     );
@@ -12641,6 +13117,80 @@ app.put('/api/marketplace/seller/location', authorizeRoles('seller'), async (req
   }
 });
 
+// CUSTOMER: Browse Marketplace Products
+app.get('/api/marketplace/products', authorizeRoles('customer'), async (req, res) => {
+  const rawStoreId = req.query.storeId;
+  const storeId = rawStoreId === undefined ? null : Number(rawStoreId);
+
+  const category =
+    typeof req.query.category === 'string'
+      ? req.query.category.trim()
+      : '';
+
+  const search =
+    typeof req.query.search === 'string'
+      ? req.query.search.trim()
+      : '';
+
+  if (
+    (storeId !== null &&
+      (!Number.isInteger(storeId) || storeId <= 0)) ||
+    category.length > 100 ||
+    search.length > 100
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Invalid Marketplace search or filter parameters.'
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT
+         mp.id,
+         mp.store_id,
+         mp.name,
+         mp.description,
+         mp.price,
+         mp.inventory_count,
+         mp.category,
+         mp.is_available,
+         mp.created_at,
+         mp.updated_at,
+         sp.store_name,
+         sp.store_type,
+         sp.business_address,
+         sp.is_open
+       FROM marketplace_products mp
+       INNER JOIN seller_profiles sp ON sp.id = mp.store_id
+       WHERE mp.is_available = TRUE
+         AND mp.inventory_count > 0
+         AND sp.is_open = TRUE
+         AND ($1::int IS NULL OR mp.store_id = $1)
+         AND ($2::text = '' OR mp.category = $2)
+         AND (
+           $3::text = ''
+           OR mp.name ILIKE '%' || $3 || '%'
+           OR COALESCE(mp.description, '') ILIKE '%' || $3 || '%'
+         )
+       ORDER BY mp.created_at DESC, mp.id DESC
+       LIMIT 100`,
+      [storeId, category, search]
+    );
+
+    return res.json({
+      success: true,
+      products: result.rows
+    });
+  } catch (error) {
+    console.error('[MARKETPLACE-CATALOGUE-ERROR]', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to load Marketplace products.'
+    });
+  }
+});
 // MERCHANT/RESTAURANT: Create Product
 app.post('/api/marketplace/products', authorizeRoles('seller'), async (req, res) => {
   const { name, description, price, inventoryCount, category } = req.body;
@@ -12733,10 +13283,107 @@ app.post('/api/marketplace/orders', authorizeRoles('customer'), async (req, res)
     }
   }
 
+  const productIds = items.map(entry => Number(entry.productId));
+  if (new Set(productIds).size !== productIds.length) {
+    return res.status(422).json({
+      success: false,
+      message: 'Duplicate product IDs are not allowed in one marketplace order. Combine quantities for each product.'
+    });
+  }
+  // Require a stable client-generated key for safe checkout retries.
+  const idempotencyKey = String(
+    req.get('Idempotency-Key') || ''
+  ).trim();
+
+  if (!/^[A-Za-z0-9._:-]{16,128}$/.test(idempotencyKey)) {
+    return res.status(400).json({
+      success: false,
+      message: 'A valid Idempotency-Key header is required. Reuse the same key when retrying checkout.'
+    });
+  }
+
+  // Canonicalize cart items so their ordering does not change the fingerprint.
+  const fingerprintItems = items
+    .map(entry => ({
+      productId: Number(entry.productId),
+      quantity: Number(entry.quantity)
+    }))
+    .sort((a, b) => a.productId - b.productId);
+
+  const requestFingerprint = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({
+      storeId: storeIdValue,
+      items: fingerprintItems,
+      deliveryAddress: deliveryAddress.trim(),
+      latitude: destinationLatitude,
+      longitude: destinationLongitude,
+      paymentMethod: String(paymentMethod || 'CARD').trim().toUpperCase()
+    }))
+    .digest('hex');
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
+
+    // Serialize concurrent submissions using the same customer/key pair.
+    await client.query(
+      'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+      [`${req.user.id}:${idempotencyKey}`]
+    );
+
+    // Recover an existing order before checking or deducting inventory again.
+    const existingOrderResult = await client.query(
+      `SELECT
+         id,
+         request_fingerprint,
+         total_amount,
+         delivery_fee,
+         distance_km,
+         payment_status,
+         status
+       FROM marketplace_orders
+       WHERE customer_id = $1
+         AND idempotency_key = $2
+       LIMIT 1
+       FOR UPDATE`,
+      [req.user.id, idempotencyKey]
+    );
+
+    const existingOrder = existingOrderResult.rows[0];
+
+    if (existingOrder) {
+      if (
+        !existingOrder.request_fingerprint ||
+        existingOrder.request_fingerprint !== requestFingerprint
+      ) {
+        await client.query('ROLLBACK');
+
+        return res.status(409).json({
+          success: false,
+          message: 'This Idempotency-Key was already used with different checkout details. Use a new key for a different order.'
+        });
+      }
+
+      await client.query('COMMIT');
+
+      const existingSubtotal = Number(existingOrder.total_amount);
+      const existingDeliveryFee = Number(existingOrder.delivery_fee);
+
+      return res.status(200).json({
+        success: true,
+        message: 'Existing marketplace order recovered.',
+        idempotentReplay: true,
+        orderId: existingOrder.id,
+        subtotal: existingSubtotal,
+        deliveryFee: existingDeliveryFee,
+        distanceKm: Number(existingOrder.distance_km),
+        totalPayable: existingSubtotal + existingDeliveryFee,
+        total: existingSubtotal + existingDeliveryFee,
+        paymentStatus: existingOrder.payment_status,
+        status: existingOrder.status
+      });
+    }
 
     const store = await client.query(
       `SELECT id, is_open, business_address, latitude, longitude
@@ -12863,9 +13510,11 @@ app.post('/api/marketplace/orders', authorizeRoles('customer'), async (req, res)
          payment_method,
          delivery_address,
          delivery_latitude,
-         delivery_longitude
+         delivery_longitude,
+         idempotency_key,
+         request_fingerprint
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        RETURNING id`,
       [
         req.user.id,
@@ -12876,7 +13525,9 @@ app.post('/api/marketplace/orders', authorizeRoles('customer'), async (req, res)
         paymentMethod || 'CARD',
         deliveryAddress.trim(),
         destinationLatitude,
-        destinationLongitude
+        destinationLongitude,
+        idempotencyKey,
+        requestFingerprint
       ]
     );
 
@@ -12904,6 +13555,20 @@ app.post('/api/marketplace/orders', authorizeRoles('customer'), async (req, res)
          SET inventory_count = inventory_count - $1
          WHERE id = $2`,
         [entry.qty, entry.item.id]
+      );
+      // Record the stock reservation in the same transaction as
+      // the order and inventory deduction.
+      await client.query(
+        `INSERT INTO marketplace_stock_reservations
+           (order_id, product_id, quantity, status, expires_at)
+         VALUES
+           ($1, $2, $3, 'RESERVED',
+            CURRENT_TIMESTAMP + INTERVAL '30 minutes')`,
+        [
+          orderResult.rows[0].id,
+          entry.item.id,
+          entry.qty
+        ]
       );
     }
 
@@ -14377,6 +15042,217 @@ app.post('/api/marketplace/orders/payment/verify', authorizeRoles('customer'), a
 
     const payment = gatewayResponse.data?.data;
 
+    // Recover stock only when Paystack explicitly confirms failure.
+    // Pending, abandoned, timeout and unknown outcomes retain their
+    // existing reservation for reconciliation.
+    if (payment?.status === 'failed' && payment.reference === reference) {
+      const failureClient = await pool.connect();
+
+      try {
+        await failureClient.query('BEGIN');
+
+        const metadata = payment.metadata || {};
+        const orderId = Number(metadata.orderId);
+        const transactionId = Number(metadata.transactionId);
+        const customerId = Number(req.user.id);
+
+        if (
+          !Number.isSafeInteger(orderId) ||
+          orderId <= 0 ||
+          !Number.isSafeInteger(transactionId) ||
+          transactionId <= 0 ||
+          Number(metadata.userId) !== customerId
+        ) {
+          throw new Error('Failed marketplace payment metadata is invalid.');
+        }
+
+        const transactionResult = await failureClient.query(
+          `SELECT t.*, w.user_id
+           FROM transactions t
+           INNER JOIN wallets w ON w.id = t.wallet_id
+           WHERE LOWER(t.payment_provider) = 'paystack'
+             AND t.payment_reference = $1
+           FOR UPDATE OF t`,
+          [reference]
+        );
+
+        const transaction = transactionResult.rows[0];
+
+        if (
+          !transaction ||
+          transaction.type !== 'MARKETPLACE_PAYMENT' ||
+          Number(transaction.id) !== transactionId ||
+          Number(transaction.user_id) !== customerId ||
+          transaction.status !== 'PENDING'
+        ) {
+          throw new Error('Failed payment does not match a pending customer marketplace transaction.');
+        }
+
+        const expectedAmount = Math.round(
+          Math.abs(Number(transaction.amount)) * 100
+        );
+
+        if (
+          !Number.isSafeInteger(expectedAmount) ||
+          !Number.isSafeInteger(payment.amount) ||
+          expectedAmount !== payment.amount ||
+          payment.currency !== 'NGN'
+        ) {
+          throw new Error('Failed marketplace payment amount or currency mismatch.');
+        }
+
+        const orderResult = await failureClient.query(
+          `SELECT *
+           FROM marketplace_orders
+           WHERE id = $1 AND customer_id = $2
+           FOR UPDATE`,
+          [orderId, customerId]
+        );
+
+        const order = orderResult.rows[0];
+
+        if (
+          !order ||
+          order.payment_status !== 'PENDING' ||
+          order.status === 'CANCELLED'
+        ) {
+          throw new Error('Marketplace order is not eligible for failed-payment recovery.');
+        }
+
+        const escrowResult = await failureClient.query(
+          `SELECT id
+           FROM marketplace_order_escrows
+           WHERE order_id = $1
+           FOR UPDATE`,
+          [orderId]
+        );
+
+        if (escrowResult.rows.length) {
+          throw new Error('Marketplace escrow already exists; stock recovery is blocked.');
+        }
+
+        const reservationResult = await failureClient.query(
+          `SELECT id, product_id, quantity, status
+           FROM marketplace_stock_reservations
+           WHERE order_id = $1
+           FOR UPDATE`,
+          [orderId]
+        );
+
+        const itemResult = await failureClient.query(
+          `SELECT product_id, SUM(quantity)::int AS quantity
+           FROM order_items
+           WHERE order_id = $1
+           GROUP BY product_id`,
+          [orderId]
+        );
+
+        const reservations = reservationResult.rows;
+        const items = itemResult.rows;
+
+        if (
+          reservations.length === 0 ||
+          reservations.length !== items.length
+        ) {
+          throw new Error('Marketplace stock reservation records are incomplete; manual reconciliation is required.');
+        }
+
+        const itemQuantities = new Map(
+          items.map(item => [
+            Number(item.product_id),
+            Number(item.quantity)
+          ])
+        );
+
+        for (const reservation of reservations) {
+          const productId = Number(reservation.product_id);
+          const quantity = Number(reservation.quantity);
+
+          if (
+            reservation.status !== 'RESERVED' ||
+            !Number.isSafeInteger(quantity) ||
+            quantity <= 0 ||
+            itemQuantities.get(productId) !== quantity
+          ) {
+            throw new Error('Marketplace stock reservation mismatch; manual reconciliation is required.');
+          }
+        }
+
+        // Restore inventory and release each reservation atomically.
+        for (const reservation of reservations) {
+          const restored = await failureClient.query(
+            `UPDATE marketplace_products
+             SET inventory_count = inventory_count + $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2
+             RETURNING id`,
+            [reservation.quantity, reservation.product_id]
+          );
+
+          if (!restored.rows.length) {
+            throw new Error('Unable to restore marketplace product inventory.');
+          }
+        }
+
+        const released = await failureClient.query(
+          `UPDATE marketplace_stock_reservations
+           SET status = 'RELEASED',
+               released_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE order_id = $1
+             AND status = 'RESERVED'
+           RETURNING id`,
+          [orderId]
+        );
+
+        if (released.rows.length !== reservations.length) {
+          throw new Error('Marketplace stock reservation release was incomplete.');
+        }
+
+        const failedTransaction = await failureClient.query(
+          `UPDATE transactions
+           SET status = 'FAILED'
+           WHERE id = $1 AND status = 'PENDING'
+           RETURNING id`,
+          [transaction.id]
+        );
+
+        if (!failedTransaction.rows.length) {
+          throw new Error('Marketplace payment transaction status changed during recovery.');
+        }
+
+        const failedOrder = await failureClient.query(
+          `UPDATE marketplace_orders
+           SET payment_status = 'FAILED',
+               status = 'CANCELLED',
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1
+             AND customer_id = $2
+             AND payment_status = 'PENDING'
+           RETURNING id`,
+          [orderId, customerId]
+        );
+
+        if (!failedOrder.rows.length) {
+          throw new Error('Marketplace order status changed during recovery.');
+        }
+
+        await failureClient.query('COMMIT');
+
+        return res.json({
+          success: true,
+          paymentFailed: true,
+          orderId,
+          message: 'Paystack confirmed the payment failed. The order was cancelled and reserved stock was restored.'
+        });
+      } catch (failureError) {
+        await failureClient.query('ROLLBACK').catch(() => {});
+        throw failureError;
+      } finally {
+        failureClient.release();
+      }
+    }
+
     if (
       !payment ||
       payment.status !== 'success' ||
@@ -15230,6 +16106,50 @@ return 'JOB_ACCESS';
         (grossTotal - commission) * 100
       ) / 100;
 
+      // Verify that every order item has a matching stock reservation.
+      const reservationCheck = await client.query(
+        `SELECT
+           COUNT(oi.id)::int AS item_count,
+           COUNT(r.id)::int AS reservation_count,
+           COALESCE(
+             BOOL_AND(
+               r.quantity = oi.quantity
+               AND r.status IN ('RESERVED', 'COMMITTED')
+             ),
+             FALSE
+           ) AS reservations_valid
+         FROM order_items oi
+         LEFT JOIN marketplace_stock_reservations r
+           ON r.order_id = oi.order_id
+          AND r.product_id = oi.product_id
+         WHERE oi.order_id = $1`,
+        [orderId]
+      );
+
+      const reservationSummary = reservationCheck.rows[0];
+
+      if (
+        !reservationSummary ||
+        Number(reservationSummary.item_count) <= 0 ||
+        Number(reservationSummary.item_count) !==
+          Number(reservationSummary.reservation_count) ||
+        reservationSummary.reservations_valid !== true
+      ) {
+        throw new Error(
+          'Marketplace stock reservations are missing or inconsistent; payment settlement requires reconciliation.'
+        );
+      }
+
+      // Commit reservations atomically with payment settlement.
+      await client.query(
+        `UPDATE marketplace_stock_reservations
+         SET status = 'COMMITTED',
+             committed_at = COALESCE(committed_at, CURRENT_TIMESTAMP),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE order_id = $1
+           AND status = 'RESERVED'`,
+        [orderId]
+      );
       // Hold the seller's 90% in escrow until delivery confirmation.
       // The delivery fee is recorded separately and is not deducted
       // from the seller's share.
@@ -17063,3 +17983,6 @@ function authorizeRoles(...allowedRoles) {
     return next();
   };
 }
+
+
+

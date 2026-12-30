@@ -5,6 +5,32 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const axios = require('axios');
 const crypto = require('crypto');
+const { S3Client, PutObjectCommand, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+
+const fagaS3Client = new S3Client({
+  region: process.env.AWS_DEFAULT_REGION || 'eu-north-1',
+  forcePathStyle: String(process.env.AWS_USE_PATH_STYLE_ENDPOINT || 'false').toLowerCase() === 'true'
+});
+
+const FAGA_CV_MAX_BYTES = 5 * 1024 * 1024;
+const FAGA_CV_PREFIX = 'private/job-cvs/';
+
+function fagaCvStorageReady() {
+  return Boolean(
+    process.env.AWS_BUCKET &&
+    process.env.AWS_DEFAULT_REGION &&
+    process.env.AWS_ACCESS_KEY_ID &&
+    process.env.AWS_SECRET_ACCESS_KEY
+  );
+}
+
+function fagaCvKeyForUser(key, userId) {
+  return typeof key === 'string' &&
+    key.startsWith(`${FAGA_CV_PREFIX}${userId}/`) &&
+    key.endsWith('.pdf') &&
+    !key.includes('..');
+}
 const { fagaSafeHexCompare, verifyFagaPaystackSignature } = require('./paystack-signatures');
 const {
   createProviderPayoutRouter,
@@ -9698,6 +9724,351 @@ app.get(
 
 
 // ---------------------------------------------------------
+
+// FAGA_PRIVATE_CV_S3_INTEGRATION
+// =========================================================
+// PRIVATE APPLICANT CV STORAGE
+// =========================================================
+
+// Applicant: request a short-lived PDF upload URL.
+app.post('/api/job-applicant/cv/upload-url', async (req, res) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
+
+  if (!fagaCvStorageReady()) {
+    return res.status(503).json({ success: false, message: 'CV storage is not configured.' });
+  }
+
+  const { fileName, contentType, fileSize } = req.body || {};
+
+  if (
+    typeof fileName !== 'string' ||
+    fileName.length > 255 ||
+    !/\.pdf$/i.test(fileName.trim()) ||
+    contentType !== 'application/pdf' ||
+    !Number.isInteger(fileSize) ||
+    fileSize < 1 ||
+    fileSize > FAGA_CV_MAX_BYTES
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Please select a PDF file no larger than 5 MB.'
+    });
+  }
+
+  try {
+    const profile = await pool.query(
+      'SELECT id FROM job_applicant_profiles WHERE user_id = $1 LIMIT 1',
+      [req.user.id]
+    );
+
+    if (!profile.rows.length) {
+      return res.status(409).json({
+        success: false,
+        message: 'Please save your applicant profile before uploading a CV.'
+      });
+    }
+
+    const objectKey = `${FAGA_CV_PREFIX}${req.user.id}/${crypto.randomUUID()}.pdf`;
+
+    const command = new PutObjectCommand({
+      Bucket: process.env.AWS_BUCKET,
+      Key: objectKey,
+      ContentType: 'application/pdf',
+      ServerSideEncryption: 'AES256'
+    });
+
+    const uploadUrl = await getSignedUrl(fagaS3Client, command, {
+      expiresIn: 300
+    });
+
+    return res.json({
+      success: true,
+      uploadUrl,
+      objectKey,
+      expiresIn: 300,
+      maxFileSize: FAGA_CV_MAX_BYTES,
+      headers: { 'Content-Type': 'application/pdf', 'x-amz-server-side-encryption': 'AES256' }
+    });
+  } catch (error) {
+    console.error('Applicant CV upload URL error:', error.name, error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to prepare CV upload.'
+    });
+  }
+});
+
+// Applicant: verify uploaded PDF and save its private object key.
+app.post('/api/job-applicant/cv/confirm', async (req, res) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
+
+  if (!fagaCvStorageReady()) {
+    return res.status(503).json({ success: false, message: 'CV storage is not configured.' });
+  }
+
+  const { objectKey } = req.body || {};
+
+  if (!fagaCvKeyForUser(objectKey, req.user.id)) {
+    return res.status(422).json({ success: false, message: 'Invalid CV upload reference.' });
+  }
+
+  try {
+    const head = await fagaS3Client.send(new HeadObjectCommand({
+      Bucket: process.env.AWS_BUCKET,
+      Key: objectKey
+    }));
+
+    if (
+      head.ContentType !== 'application/pdf' ||
+      !Number.isInteger(head.ContentLength) ||
+      head.ContentLength < 1 ||
+      head.ContentLength > FAGA_CV_MAX_BYTES
+    ) {
+      return res.status(422).json({
+        success: false,
+        message: 'The uploaded file is not an accepted PDF or exceeds 5 MB.'
+      });
+    }
+
+    const firstBytes = await fagaS3Client.send(new GetObjectCommand({
+      Bucket: process.env.AWS_BUCKET,
+      Key: objectKey,
+      Range: 'bytes=0-4'
+    }));
+
+    const pdfHeader = Buffer.from(
+      await firstBytes.Body.transformToByteArray()
+    ).toString('ascii');
+
+    if (!pdfHeader.startsWith('%PDF-')) {
+      return res.status(422).json({
+        success: false,
+        message: 'The uploaded file does not contain a valid PDF header.'
+      });
+    }
+
+    const updated = await pool.query(
+      `WITH previous AS (
+         SELECT cv_url FROM job_applicant_profiles WHERE user_id = $1
+       ),
+       updated AS (
+         UPDATE job_applicant_profiles
+         SET cv_url = $2, updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $1
+         RETURNING cv_url
+       )
+       SELECT previous.cv_url AS "previousCvKey", updated.cv_url
+       FROM previous CROSS JOIN updated`,
+      [req.user.id, objectKey]
+    );
+
+    if (!updated.rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'Applicant profile not found. Save your profile first.'
+      });
+    }
+
+    const previousKey = updated.rows[0].previousCvKey;
+
+    if (
+      previousKey &&
+      previousKey !== objectKey &&
+      fagaCvKeyForUser(previousKey, req.user.id)
+    ) {
+      try {
+        await fagaS3Client.send(new DeleteObjectCommand({
+          Bucket: process.env.AWS_BUCKET,
+          Key: previousKey
+        }));
+      } catch (cleanupError) {
+        console.error('Previous CV cleanup failed:', cleanupError.name, cleanupError.message);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: 'CV uploaded successfully.',
+      hasCv: true
+    });
+  } catch (error) {
+    console.error('Applicant CV confirmation error:', error.name, error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to verify and save the uploaded CV.'
+    });
+  }
+});
+
+// Applicant: generate a private, temporary CV download URL.
+app.get('/api/job-applicant/cv/download-url', async (req, res) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
+
+  if (!fagaCvStorageReady()) {
+    return res.status(503).json({ success: false, message: 'CV storage is not configured.' });
+  }
+
+  try {
+    const result = await pool.query(
+      'SELECT cv_url FROM job_applicant_profiles WHERE user_id = $1 LIMIT 1',
+      [req.user.id]
+    );
+
+    const key = result.rows[0]?.cv_url;
+
+    if (!fagaCvKeyForUser(key, req.user.id)) {
+      return res.status(404).json({ success: false, message: 'No uploaded CV was found.' });
+    }
+
+    const downloadUrl = await getSignedUrl(
+      fagaS3Client,
+      new GetObjectCommand({
+        Bucket: process.env.AWS_BUCKET,
+        Key: key,
+        ResponseContentType: 'application/pdf',
+        ResponseContentDisposition: 'attachment; filename="FAGA-CV.pdf"'
+      }),
+      { expiresIn: 60 }
+    );
+
+    return res.json({ success: true, downloadUrl, expiresIn: 60 });
+  } catch (error) {
+    console.error('Applicant CV download URL error:', error.name, error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to prepare CV download.'
+    });
+  }
+});
+
+// Applicant: remove their CV.
+app.delete('/api/job-applicant/cv', async (req, res) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  }
+
+  if (!fagaCvStorageReady()) {
+    return res.status(503).json({ success: false, message: 'CV storage is not configured.' });
+  }
+
+  try {
+    const result = await pool.query(
+      `WITH previous AS (
+         SELECT cv_url FROM job_applicant_profiles WHERE user_id = $1
+       ),
+       updated AS (
+         UPDATE job_applicant_profiles
+         SET cv_url = '', updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $1
+         RETURNING user_id
+       )
+       SELECT previous.cv_url AS "previousCvKey"
+       FROM previous CROSS JOIN updated`,
+      [req.user.id]
+    );
+
+    if (!result.rows.length) {
+      return res.status(404).json({ success: false, message: 'Applicant profile not found.' });
+    }
+
+    const previousKey = result.rows[0].previousCvKey;
+
+    if (fagaCvKeyForUser(previousKey, req.user.id)) {
+      try {
+        await fagaS3Client.send(new DeleteObjectCommand({
+          Bucket: process.env.AWS_BUCKET,
+          Key: previousKey
+        }));
+      } catch (cleanupError) {
+        console.error('CV deletion cleanup failed:', cleanupError.name, cleanupError.message);
+        return res.status(502).json({
+          success: false,
+          message: 'CV reference was removed, but storage cleanup needs attention.'
+        });
+      }
+    }
+
+    return res.json({ success: true, message: 'CV removed successfully.' });
+  } catch (error) {
+    console.error('Applicant CV removal error:', error.name, error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to remove CV.'
+    });
+  }
+});
+
+// Employer: download a CV only for an application belonging to their job.
+app.get(
+  '/api/job-provider/applications/:id/cv',
+  authorizeRoles('job_provider'),
+  async (req, res) => {
+    if (!req.user) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    if (!fagaCvStorageReady()) {
+      return res.status(503).json({ success: false, message: 'CV storage is not configured.' });
+    }
+
+    const applicationId = Number.parseInt(req.params.id, 10);
+
+    if (!Number.isSafeInteger(applicationId) || applicationId < 1) {
+      return res.status(422).json({ success: false, message: 'Invalid application ID.' });
+    }
+
+    try {
+      const result = await pool.query(
+        `SELECT ja.applicant_id, p.cv_url
+         FROM job_applications ja
+         INNER JOIN jobs j ON j.id = ja.job_id
+         LEFT JOIN job_applicant_profiles p ON p.user_id = ja.applicant_id
+         WHERE ja.id = $1 AND j.provider_id = $2
+         LIMIT 1`,
+        [applicationId, req.user.id]
+      );
+
+      if (!result.rows.length) {
+        return res.status(404).json({
+          success: false,
+          message: 'Application not found or you do not own its job.'
+        });
+      }
+
+      const row = result.rows[0];
+
+      if (!fagaCvKeyForUser(row.cv_url, row.applicant_id)) {
+        return res.status(404).json({ success: false, message: 'Applicant has not uploaded a CV.' });
+      }
+
+      const downloadUrl = await getSignedUrl(
+        fagaS3Client,
+        new GetObjectCommand({
+          Bucket: process.env.AWS_BUCKET,
+          Key: row.cv_url,
+          ResponseContentType: 'application/pdf',
+          ResponseContentDisposition: 'attachment; filename="Applicant-CV.pdf"'
+        }),
+        { expiresIn: 60 }
+      );
+
+      return res.json({ success: true, downloadUrl, expiresIn: 60 });
+    } catch (error) {
+      console.error('Employer CV download URL error:', error.name, error.message);
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to prepare applicant CV download.'
+      });
+    }
+  }
+);
+
 // JOB APPLICANT ACCESS: STATUS + PAYSTACK CHECKOUT + VERIFY
 // ---------------------------------------------------------
 const JOB_ACCESS_PLANS = Object.freeze({
@@ -10233,7 +10604,7 @@ app.get(
           p.skills,
           p.experience,
           p.education,
-          p.cv_url AS "cvUrl",
+          (COALESCE(p.cv_url, '') <> '') AS "hasCv",
           p.location,
 
           ja.cover_letter AS "coverLetter",
@@ -18064,6 +18435,3 @@ function authorizeRoles(...allowedRoles) {
     return next();
   };
 }
-
-
-

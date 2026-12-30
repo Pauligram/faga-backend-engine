@@ -2308,6 +2308,587 @@ app.put('/api/me', async (req, res) => {
     });
   }
 });
+
+// ==========================================
+// FAGA CUSTOMER SAVED ADDRESS API
+// ==========================================
+
+// GET CUSTOMER ADDRESSES
+app.get('/api/addresses', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `
+      SELECT
+        id,
+        address_line AS "addressLine",
+        city,
+        is_default AS "isDefault"
+      FROM addresses
+      WHERE user_id = $1
+      ORDER BY is_default DESC, created_at DESC, id DESC
+      `,
+      [req.user.id]
+    );
+
+    return res.json({
+      success: true,
+      addresses: result.rows
+    });
+  } catch (error) {
+    console.error('Saved address listing error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to load your saved addresses.'
+    });
+  }
+});
+
+
+// CREATE CUSTOMER ADDRESS
+app.post('/api/addresses', async (req, res) => {
+  const body = req.body || {};
+
+  const addressLine =
+    typeof body.addressLine === 'string'
+      ? body.addressLine.trim()
+      : '';
+
+  const city =
+    typeof body.city === 'string'
+      ? body.city.trim()
+      : '';
+
+  const requestedDefault = body.isDefault === true;
+
+  if (
+    !addressLine ||
+    addressLine.length > 255 ||
+    !city ||
+    city.length > 100
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Enter a valid address and city.'
+    });
+  }
+
+  let client;
+  let transactionStarted = false;
+
+  try {
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const userResult = await client.query(
+      `
+      SELECT id
+      FROM users
+      WHERE id = $1
+        AND is_active = true
+      FOR UPDATE
+      `,
+      [req.user.id]
+    );
+
+    if (!userResult.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(401).json({
+        success: false,
+        message: 'Your account is unavailable.'
+      });
+    }
+
+    const countResult = await client.query(
+      `
+      SELECT COUNT(*)::INTEGER AS total
+      FROM addresses
+      WHERE user_id = $1
+      `,
+      [req.user.id]
+    );
+
+    const makeDefault =
+      requestedDefault ||
+      Number(countResult.rows[0].total) === 0;
+
+    if (makeDefault) {
+      await client.query(
+        `
+        UPDATE addresses
+        SET is_default = false
+        WHERE user_id = $1
+        `,
+        [req.user.id]
+      );
+    }
+
+    const result = await client.query(
+      `
+      INSERT INTO addresses (
+        user_id,
+        address_line,
+        city,
+        is_default
+      )
+      VALUES ($1, $2, $3, $4)
+      RETURNING
+        id,
+        address_line AS "addressLine",
+        city,
+        is_default AS "isDefault"
+      `,
+      [
+        req.user.id,
+        addressLine,
+        city,
+        makeDefault
+      ]
+    );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return res.status(201).json({
+      success: true,
+      message: 'Address saved successfully.',
+      address: result.rows[0]
+    });
+
+  } catch (error) {
+    if (client && transactionStarted) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error('Saved address creation error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to save your address.'
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
+
+// UPDATE CUSTOMER ADDRESS
+app.put('/api/addresses/:id', async (req, res) => {
+  const addressId = Number(req.params.id);
+  const body = req.body || {};
+
+  const addressLine =
+    typeof body.addressLine === 'string'
+      ? body.addressLine.trim()
+      : '';
+
+  const city =
+    typeof body.city === 'string'
+      ? body.city.trim()
+      : '';
+
+  if (
+    !Number.isSafeInteger(addressId) ||
+    addressId <= 0 ||
+    !addressLine ||
+    addressLine.length > 255 ||
+    !city ||
+    city.length > 100
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Enter a valid address, city and address ID.'
+    });
+  }
+
+  let client;
+  let transactionStarted = false;
+
+  try {
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const userResult = await client.query(
+      `
+      SELECT id
+      FROM users
+      WHERE id = $1
+        AND is_active = true
+      FOR UPDATE
+      `,
+      [req.user.id]
+    );
+
+    if (!userResult.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(401).json({
+        success: false,
+        message: 'Your account is unavailable.'
+      });
+    }
+
+    const existing = await client.query(
+      `
+      SELECT id, is_default
+      FROM addresses
+      WHERE id = $1
+        AND user_id = $2
+      FOR UPDATE
+      `,
+      [addressId, req.user.id]
+    );
+
+    if (!existing.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(404).json({
+        success: false,
+        message: 'Saved address not found.'
+      });
+    }
+
+    const makeDefault =
+      body.isDefault === true ||
+      existing.rows[0].is_default === true;
+
+    if (body.isDefault === true) {
+      await client.query(
+        `
+        UPDATE addresses
+        SET is_default = false
+        WHERE user_id = $1
+          AND id <> $2
+        `,
+        [req.user.id, addressId]
+      );
+    }
+
+    const result = await client.query(
+      `
+      UPDATE addresses
+      SET
+        address_line = $1,
+        city = $2,
+        is_default = $3
+      WHERE id = $4
+        AND user_id = $5
+      RETURNING
+        id,
+        address_line AS "addressLine",
+        city,
+        is_default AS "isDefault"
+      `,
+      [
+        addressLine,
+        city,
+        makeDefault,
+        addressId,
+        req.user.id
+      ]
+    );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+      message: 'Address updated successfully.',
+      address: result.rows[0]
+    });
+
+  } catch (error) {
+    if (client && transactionStarted) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error('Saved address update error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to update your address.'
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
+
+// SET DEFAULT CUSTOMER ADDRESS
+app.patch('/api/addresses/:id/default', async (req, res) => {
+  const addressId = Number(req.params.id);
+
+  if (
+    !Number.isSafeInteger(addressId) ||
+    addressId <= 0
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Invalid address ID.'
+    });
+  }
+
+  let client;
+  let transactionStarted = false;
+
+  try {
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const userResult = await client.query(
+      `
+      SELECT id
+      FROM users
+      WHERE id = $1
+        AND is_active = true
+      FOR UPDATE
+      `,
+      [req.user.id]
+    );
+
+    if (!userResult.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(401).json({
+        success: false,
+        message: 'Your account is unavailable.'
+      });
+    }
+
+    const addressResult = await client.query(
+      `
+      SELECT id
+      FROM addresses
+      WHERE id = $1
+        AND user_id = $2
+      FOR UPDATE
+      `,
+      [addressId, req.user.id]
+    );
+
+    if (!addressResult.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(404).json({
+        success: false,
+        message: 'Saved address not found.'
+      });
+    }
+
+    await client.query(
+      `
+      UPDATE addresses
+      SET is_default = false
+      WHERE user_id = $1
+      `,
+      [req.user.id]
+    );
+
+    const result = await client.query(
+      `
+      UPDATE addresses
+      SET is_default = true
+      WHERE id = $1
+        AND user_id = $2
+      RETURNING
+        id,
+        address_line AS "addressLine",
+        city,
+        is_default AS "isDefault"
+      `,
+      [addressId, req.user.id]
+    );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+      message: 'Default address updated.',
+      address: result.rows[0]
+    });
+
+  } catch (error) {
+    if (client && transactionStarted) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error('Default address update error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to set your default address.'
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
+
+// DELETE CUSTOMER ADDRESS
+app.delete('/api/addresses/:id', async (req, res) => {
+  const addressId = Number(req.params.id);
+
+  if (
+    !Number.isSafeInteger(addressId) ||
+    addressId <= 0
+  ) {
+    return res.status(422).json({
+      success: false,
+      message: 'Invalid address ID.'
+    });
+  }
+
+  let client;
+  let transactionStarted = false;
+
+  try {
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const userResult = await client.query(
+      `
+      SELECT id
+      FROM users
+      WHERE id = $1
+        AND is_active = true
+      FOR UPDATE
+      `,
+      [req.user.id]
+    );
+
+    if (!userResult.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(401).json({
+        success: false,
+        message: 'Your account is unavailable.'
+      });
+    }
+
+    const existing = await client.query(
+      `
+      SELECT id, is_default
+      FROM addresses
+      WHERE id = $1
+        AND user_id = $2
+      FOR UPDATE
+      `,
+      [addressId, req.user.id]
+    );
+
+    if (!existing.rows.length) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return res.status(404).json({
+        success: false,
+        message: 'Saved address not found.'
+      });
+    }
+
+    const wasDefault =
+      existing.rows[0].is_default === true;
+
+    await client.query(
+      `
+      DELETE FROM addresses
+      WHERE id = $1
+        AND user_id = $2
+      `,
+      [addressId, req.user.id]
+    );
+
+    let promotedAddress = null;
+
+    if (wasDefault) {
+      const nextAddress = await client.query(
+        `
+        SELECT id
+        FROM addresses
+        WHERE user_id = $1
+        ORDER BY created_at ASC, id ASC
+        LIMIT 1
+        FOR UPDATE
+        `,
+        [req.user.id]
+      );
+
+      if (nextAddress.rows.length) {
+        const promoted = await client.query(
+          `
+          UPDATE addresses
+          SET is_default = true
+          WHERE id = $1
+            AND user_id = $2
+          RETURNING
+            id,
+            address_line AS "addressLine",
+            city,
+            is_default AS "isDefault"
+          `,
+          [
+            nextAddress.rows[0].id,
+            req.user.id
+          ]
+        );
+
+        promotedAddress = promoted.rows[0];
+      }
+    }
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+      message: 'Address deleted successfully.',
+      promotedAddress
+    });
+
+  } catch (error) {
+    if (client && transactionStarted) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error('Saved address deletion error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to delete your address.'
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+});
+
 // FAGA SERVICE / ROUTING CONFIGURATION
 // ==========================================
 

@@ -14418,6 +14418,56 @@ app.get('/api/services/search-artisans', authorizeRoles('customer'), async (req,
 });
 
 // CUSTOMER: Book an Artisan with Overlap Scheduling Matrix Safeguard
+ // CUSTOMER: Retrieve the authenticated customer's artisan booking history
+app.get('/api/services/bookings', authorizeRoles('customer'), async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT
+         ab.id,
+         ab.customer_id,
+         ab.artisan_id,
+         ab.booking_date,
+         ab.time_slot,
+         ab.status,
+         ab.agreed_cost,
+         ab.payment_status,
+         ab.problem_description,
+         ab.created_at,
+         ab.updated_at,
+         ap.service_type,
+         ap.hourly_rate,
+         ap.bio AS artisan_bio,
+         artisan.name AS artisan_name,
+         artisan.phone AS artisan_phone,
+         e.status AS escrow_status,
+         e.gross_amount AS escrow_gross_amount,
+         e.commission_amount AS escrow_commission_amount,
+         e.artisan_net_amount AS escrow_artisan_net_amount
+       FROM artisan_bookings ab
+       INNER JOIN artisan_profiles ap
+         ON ap.id = ab.artisan_id
+       INNER JOIN users artisan
+         ON artisan.id = ap.user_id
+       LEFT JOIN artisan_booking_escrows e
+         ON e.booking_id = ab.id
+       WHERE ab.customer_id = $1
+       ORDER BY ab.booking_date DESC, ab.created_at DESC
+       LIMIT 200`,
+      [req.user.id]
+    );
+
+    return res.json({
+      success: true,
+      bookings: result.rows
+    });
+  } catch (error) {
+    console.error('Customer artisan booking history error:', error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to retrieve your service bookings.'
+    });
+  }
+});
 app.post('/api/services/bookings', authorizeRoles('customer'), async (req, res) => {
   const { artisanId, bookingDate, timeSlot, agreedCost, problemDescription } = req.body;
 

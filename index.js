@@ -7045,45 +7045,20 @@ app.get(
 
     try {
 
-      let walletResult =
+      const walletResult =
         await pool.query(
           `
-          SELECT
-            id,
+          INSERT INTO wallets (
+            user_id,
             balance
-
-          FROM wallets
-
-          WHERE user_id = $1
+          )
+          VALUES ($1, 0.00)
+          ON CONFLICT (user_id)
+          DO UPDATE SET user_id = EXCLUDED.user_id
+          RETURNING id, balance
           `,
           [req.user.id]
         );
-
-
-      if (
-        walletResult.rows.length === 0
-      ) {
-
-        walletResult =
-          await pool.query(
-            `
-            INSERT INTO wallets (
-              user_id,
-              balance
-            )
-
-            VALUES (
-              $1,
-              0.00
-            )
-
-            RETURNING
-              id,
-              balance
-            `,
-            [req.user.id]
-          );
-      }
 
 
       const wallet =
@@ -7163,18 +7138,19 @@ app.post(
   '/api/finance/deposit',
   async (req, res) => {
 
-    const amount =
-      Number(req.body.amount);
-
+    const amountInput = req.body?.amount;
+    const amountText = String(amountInput ?? '').trim();
+    const amount = Number(amountText);
 
     if (
+      !/^\d+(?:\.\d{1,2})?$/.test(amountText) ||
       !Number.isFinite(amount) ||
-      amount < 100
+      amount < 100 ||
+      amount > 9999999999.99 ||
+      !Number.isSafeInteger(Math.round(amount * 100))
     ) {
-
       return res.status(400).json({
-        error:
-          'Minimum wallet funding amount is Ã¢â€šÂ¦100.'
+        error: 'Enter a valid wallet funding amount of at least NGN 100, with no more than two decimal places.'
       });
     }
 
@@ -7227,42 +7203,20 @@ app.post(
         userResult.rows[0];
 
 
-      let walletResult =
+      const walletResult =
         await client.query(
           `
-          SELECT
-            id
-
-          FROM wallets
-
-          WHERE user_id = $1
+          INSERT INTO wallets (
+            user_id,
+            balance
+          )
+          VALUES ($1, 0.00)
+          ON CONFLICT (user_id)
+          DO UPDATE SET user_id = EXCLUDED.user_id
+          RETURNING id
           `,
           [req.user.id]
         );
-
-
-      if (
-        walletResult.rows.length === 0
-      ) {
-
-        walletResult =
-          await client.query(
-            `
-            INSERT INTO wallets (
-              user_id,
-              balance
-            )
-
-            VALUES (
-              $1,
-              0.00
-            )
-
-            RETURNING id
-            `,
-            [req.user.id]
-          );
-      }
 
 
       const walletId =
@@ -7359,8 +7313,7 @@ app.post(
               reference,
 
               callback_url:
-                process.env.PAYSTACK_CALLBACK_URL ||
-                'https://faga-frontend-portal.vercel.app/user-portal/dashboard.html',
+                process.env.PAYSTACK_WALLET_CALLBACK_URL,
 
               metadata: {
 
@@ -7397,12 +7350,14 @@ app.post(
         if (
           !paystackResponse.data ||
           !paystackResponse.data.status ||
-          !paystackResponse.data.data
+          !paystackResponse.data.data ||
+          String(paystackResponse.data.data.reference || '') !== reference ||
+          !paystackResponse.data.data.authorization_url ||
+          !paystackResponse.data.data.access_code
         ) {
-
           throw new Error(
             paystackResponse.data?.message ||
-            'Paystack payment initialization failed.'
+            'Paystack returned an invalid or mismatched payment session.'
           );
         }
 
@@ -7472,7 +7427,29 @@ app.post(
 
 
 // ------------------------------------------
-// VERIFY PAYSTACK DEPOSIT
+// ------------------------------------------
+// PAYSTACK WALLET MOBILE RETURN
+// This route only redirects to the app.
+// Wallet settlement remains in the authenticated verification endpoint.
+// ------------------------------------------
+
+app.get('/payments/wallet/callback', (req, res) => {
+  const reference = String(req.query.reference || req.query.trxref || '').trim();
+  const mobileReturnUrl = new URL('faga://wallet/payment-return');
+
+  if (/^[A-Za-z0-9_-]{1,128}$/.test(reference)) {
+    mobileReturnUrl.searchParams.set('reference', reference);
+  }
+
+  if (typeof req.query.status === 'string') {
+    mobileReturnUrl.searchParams.set('status', req.query.status.slice(0, 40));
+  }
+
+  return res.redirect(302, mobileReturnUrl.toString());
+});
+
+// ------------------------------------------
+// // VERIFY PAYSTACK DEPOSIT
 // ------------------------------------------
 
 app.get(
@@ -7601,6 +7578,14 @@ app.get(
       }
 
 
+      if (
+        String(payment.reference || '') !== String(reference)
+      ) {
+        return res.status(400).json({
+          error: 'Paystack payment reference does not match the FAGA transaction.'
+        });
+      }
+
       const expectedAmountInKobo =
         Math.round(
           Number(transaction.amount) *
@@ -7689,212 +7674,34 @@ app.get(
       }
 
 
-      const client =
-        await pool.connect();
+      const settlement =
+        await fagaSettlePaystackPayment(payment);
 
-
-      try {
-
-        await client.query(
-          'BEGIN'
+      if (
+        settlement !== 'WALLET_DEPOSIT' &&
+        settlement !== 'ALREADY_SETTLED'
+      ) {
+        throw new Error(
+          `Unexpected wallet deposit settlement result: ${settlement}`
         );
-
-
-        const lockedTransaction =
-          await client.query(
-            `
-            SELECT
-
-              id,
-
-              wallet_id,
-
-              amount,
-
-              status
-
-            FROM transactions
-
-            WHERE id = $1
-
-            FOR UPDATE
-            `,
-            [transaction.id]
-          );
-
-
-        const currentTransaction =
-          lockedTransaction.rows[0];
-
-
-        if (!currentTransaction) {
-
-          await client.query(
-            'ROLLBACK'
-          );
-
-          return res.status(404).json({
-            error:
-              'FAGA transaction no longer exists.'
-          });
-        }
-
-
-        /*
-         * Idempotency protection.
-         *
-         * If the user refreshes the
-         * verification URL, the wallet
-         * must NOT be credited twice.
-         */
-
-        if (
-          currentTransaction.status ===
-          'COMPLETED'
-        ) {
-
-          await client.query(
-            'COMMIT'
-          );
-
-          return res.json({
-
-            success: true,
-
-            message:
-              'Payment already verified and wallet credited.',
-
-            reference,
-
-            status:
-              'COMPLETED',
-
-            amount:
-              Number(
-                currentTransaction.amount
-              )
-
-          });
-        }
-
-
-        if (
-          currentTransaction.status !==
-          'PENDING'
-        ) {
-
-          await client.query(
-            'ROLLBACK'
-          );
-
-          return res.status(400).json({
-
-            error:
-              'This payment transaction is no longer pending.',
-
-            status:
-              currentTransaction.status
-
-          });
-        }
-
-
-        await client.query(
-          `
-          UPDATE wallets
-
-          SET
-
-            balance =
-              balance + $1,
-
-            updated_at =
-              CURRENT_TIMESTAMP
-
-          WHERE id = $2
-          `,
-          [
-            Number(
-              currentTransaction.amount
-            ),
-
-            currentTransaction.wallet_id
-          ]
-        );
-
-
-        const completedTransaction =
-          await client.query(
-            `
-            UPDATE transactions
-
-            SET
-              status = 'COMPLETED'
-
-            WHERE id = $1
-
-            RETURNING
-
-              id,
-
-              amount,
-
-              type,
-
-              status,
-
-              description,
-
-              payment_provider
-                AS "paymentProvider",
-
-              payment_reference
-                AS "paymentReference",
-
-              created_at
-                AS "createdAt"
-            `,
-            [
-              currentTransaction.id
-            ]
-          );
-
-
-        await client.query(
-          'COMMIT'
-        );
-
-
-        return res.json({
-
-          success: true,
-
-          message:
-            'Payment verified and wallet funded successfully.',
-
-          reference,
-
-          status:
-            'COMPLETED',
-
-          transaction:
-            completedTransaction.rows[0]
-
-        });
-
-      } catch (error) {
-
-        await client.query(
-          'ROLLBACK'
-        );
-
-        throw error;
-
-      } finally {
-
-        client.release();
-
       }
+
+      return res.json({
+        success: true,
+        message: settlement === 'WALLET_DEPOSIT'
+          ? 'Payment verified and wallet funded successfully.'
+          : 'Payment was already verified and wallet credited.',
+        reference,
+        status: 'COMPLETED',
+        alreadySettled: settlement === 'ALREADY_SETTLED',
+        transaction: {
+          id: transaction.id,
+          amount: Number(transaction.amount),
+          type: 'DEPOSIT',
+          status: 'COMPLETED',
+          paymentReference: reference
+        }
+      });
 
     } catch (error) {
 
@@ -16321,6 +16128,13 @@ return 'JOB_ACCESS';
     // --------------------------------------------------------
 
     if (tx.type === 'DEPOSIT') {
+      if (
+        metadata.walletId !== undefined &&
+        Number(metadata.walletId) !== Number(tx.wallet_id)
+      ) {
+        throw new Error('Deposit wallet metadata mismatch.');
+      }
+
       const walletResult = await client.query(
         `SELECT id, user_id
          FROM wallets
@@ -16338,25 +16152,37 @@ return 'JOB_ACCESS';
         throw new Error('Deposit wallet ownership mismatch.');
       }
 
-      await client.query(
+      const creditedWallet = await client.query(
         `UPDATE wallets
-         SET balance = balance + $1,
+         SET balance = COALESCE(balance, 0) + $1,
              updated_at = CURRENT_TIMESTAMP
-         WHERE id = $2`,
-        [Number(tx.amount), wallet.id]
+         WHERE id = $2
+           AND user_id = $3
+         RETURNING id`,
+        [Number(tx.amount), wallet.id, tx.user_id]
       );
 
-      await client.query(
+      if (creditedWallet.rows.length !== 1) {
+        throw new Error('Wallet deposit credit failed; reconciliation is required.');
+      }
+
+      const completedDeposit = await client.query(
         `UPDATE transactions
          SET status = 'COMPLETED'
          WHERE id = $1
-           AND status = 'PENDING'`,
+           AND status = 'PENDING'
+         RETURNING id`,
         [tx.id]
       );
+
+      if (completedDeposit.rows.length !== 1) {
+        throw new Error('Wallet deposit transaction could not be completed; reconciliation is required.');
+      }
 
       if (ownsClient) {
         await client.query('COMMIT');
       }
+
       return 'WALLET_DEPOSIT';
     }
 

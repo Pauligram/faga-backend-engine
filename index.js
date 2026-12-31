@@ -2214,7 +2214,8 @@ app.get('/api/me', async (req, res) => {
           role,
           is_active,
           created_at,
-          updated_at
+          updated_at,
+          COALESCE(rider_available, FALSE) AS "riderAvailable"
         FROM users
         WHERE id = $1
         LIMIT 1
